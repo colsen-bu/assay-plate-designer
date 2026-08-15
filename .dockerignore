@@ -1,0 +1,16 @@
+# The CI `build` step runs `npm ci` in the workspace before `deploy` builds the
+# image from that same directory, so node_modules IS in the build context --
+# without this it would be copied in and clobber the runtime stage's
+# --omit=dev install.
+node_modules
+.next
+out
+.git
+.env*
+# Runtime state lives in the named volume, never in the image.
+data
+Dockerfile
+.dockerignore
+docker-compose.yml
+README.md
+.claude

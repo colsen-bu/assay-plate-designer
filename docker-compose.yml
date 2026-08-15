@@ -1,0 +1,46 @@
+# assay-plate-designer -- deployed by Woodpecker onto the host docker daemon.
+#
+# The container joins the external overlay network `npm_proxy`, which is where
+# nginx-proxy-manager lives. NPM reaches it by container name, so no host port
+# needs publishing. Point a Proxy Host at:  assay-plate-designer : 3000
+
+services:
+  app:
+    build: .
+    container_name: assay-plate-designer
+    restart: unless-stopped
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      # Secrets arrive as env vars on the Woodpecker deploy step; this reads them.
+      # - OPENAI_API_KEY=${OPENAI_API_KEY}
+    expose:
+      - "3000"
+    volumes:
+      # src/lib/short-links.ts persists to <cwd>/data/short-links.json. Without
+      # this volume every redeploy would silently drop every short link ever
+      # issued -- and `docker compose up --build` replaces the container.
+      - assay-plate-designer-data:/app/data
+    networks:
+      - npm_proxy
+    labels:
+      # Documentation only -- NPM does not read labels. Keeps the intended
+      # routing next to the service so the NPM UI can be rebuilt from source.
+      npm.enable: "true"
+      npm.host: "plate.mcvcllmhgb.com"
+      npm.port: "3000"
+    healthcheck:
+      # 127.0.0.1, never `localhost`: in alpine images localhost resolves to ::1
+      # first and a server bound to 0.0.0.0 (IPv4) refuses the connection.
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+networks:
+  npm_proxy:
+    external: true
+
+volumes:
+  assay-plate-designer-data:
