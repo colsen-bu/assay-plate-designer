@@ -1,25 +1,93 @@
 "use client"
 
 import React, { useState, useRef, useEffect, useCallback } from 'react';
-import { Save, FileDown, Upload, Trash, Calculator, Shuffle, FileUp, Share2, Copy, Check, X } from 'lucide-react';
+import { Save, FileDown, Upload, Trash, Calculator, Shuffle, FileUp, Share2, Copy, Check, X, LayoutGrid, FlaskConical, Droplets } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { TitrationCalculator } from '../lib/titration_calculation';
 import { createShareUrl, parseShareUrl, getNotationStats } from '../lib/plate-notation';
 import { PLATE_CONFIGURATIONS, type Well, type SavedPlate, type SelectionState } from '../lib/types';
 import packageJson from '../../package.json';
 import { CHANGELOG } from '../lib/changelog';
+import RandomizationPanel from './RandomizationPanel';
+import CompoundImportPanel from './CompoundImportPanel';
+import EchoExportPanel from './EchoExportPanel';
+import type { CompoundEntry } from '../lib/compound-import';
 
-// Add this function near the top of your component to determine well size based on plate type
-const getWellSize = (plateType: keyof typeof PLATE_CONFIGURATIONS): { width: string, height: string } => {
-  // Smaller sizes for larger plate formats and mobile
+const clamp = (value: number, min: number, max: number) => Math.min(Math.max(value, min), max);
+
+// Largest well we ever draw for a given format (px). These match what the old
+// fixed Tailwind classes rendered at desktop widths, so nothing gets bigger than
+// before -- but below this the plate scales down to whatever the container can
+// actually show, so the full plate always fits without horizontal scrolling.
+const getMaxWellPx = (plateType: keyof typeof PLATE_CONFIGURATIONS): number => {
   switch (plateType) {
     case 384:
-      return { width: 'w-8 md:w-14', height: 'h-8 md:h-14' };
+      return 56;
     case 96:
-      return { width: 'w-12 md:w-20', height: 'h-12 md:h-20' };
+      return 80;
     default:
-      return { width: 'w-16 md:w-24', height: 'h-16 md:h-24' };
+      return 96;
   }
+};
+
+interface PlateMetrics {
+  /** Edge length of a single (square) well, in px. */
+  well: number;
+  /** Row-label width / column-label height, in px. */
+  header: number;
+  headerFont: number;
+  wellFont: number;
+  wellPad: number;
+  showCellType: boolean;
+  showCompound: boolean;
+  showConcentration: boolean;
+}
+
+/**
+ * Derives every pixel dimension of the plate from the measured container width
+ * (and, on desktop, the viewport height). Wells stay square because a single
+ * `well` value is used for both axes, and the headers stay aligned because they
+ * are laid out from the very same numbers.
+ */
+const computePlateMetrics = (
+  plateType: keyof typeof PLATE_CONFIGURATIONS,
+  containerWidth: number,
+  viewportHeight: number
+): PlateMetrics => {
+  const { rows, cols } = PLATE_CONFIGURATIONS[plateType];
+  const maxWell = getMaxWellPx(plateType);
+
+  // Label gutter scales with the plate but stays readable and never hogs space.
+  const header = containerWidth > 0
+    ? clamp(Math.round((containerWidth / (cols + 1)) * 0.85), 14, 40)
+    : 40;
+
+  // Width is the hard constraint: header + cols * well must fit the container.
+  // (-1 absorbs sub-pixel rounding so we never overflow by a hair.)
+  let well = containerWidth > 0 ? (containerWidth - header - 1) / cols : maxWell;
+
+  // On desktop, also try to keep the whole plate inside the viewport height --
+  // but never shrink below a legible floor just to satisfy that (vertical
+  // scrolling is acceptable; horizontal scrolling is what we are eliminating).
+  if (viewportHeight > 0) {
+    well = Math.min(well, Math.max((viewportHeight * 0.75) / rows, 18));
+  }
+
+  // Snap to half pixels for stable borders.
+  well = Math.floor(clamp(well, 8, maxWell) * 2) / 2;
+
+  return {
+    well,
+    header,
+    headerFont: clamp(Math.round(well * 0.34), 8, 16),
+    wellFont: Math.round(clamp(well * 0.2, 6, 14) * 10) / 10,
+    wellPad: well >= 40 ? 3 : well >= 24 ? 1 : 0,
+    // Progressive disclosure: drop the least important text first, and below
+    // ~22px fall back to colour fill + the `title` tooltip on every well.
+    showCellType: well >= 60,
+    showCompound: well >= 22,
+    showConcentration: well >= 40,
+  };
 };
 
 const getCompoundColor = (compound: string, concentration?: string, allWells?: { [key: string]: Well }): string => {
@@ -134,6 +202,37 @@ const AssayPlateDesigner = () => {
   
   const plateRef = useRef(null);
 
+  // Measured plate area -> fluid well sizing (see computePlateMetrics).
+  const plateAreaRef = useRef<HTMLDivElement | null>(null);
+  const [plateArea, setPlateArea] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
+
+  useEffect(() => {
+    const el = plateAreaRef.current;
+    if (!el) return;
+
+    const measure = () => {
+      const width = el.clientWidth;
+      // Ignore viewport height on phones: the collapsing URL bar changes
+      // innerHeight while scrolling and would make wells jitter.
+      const height = window.innerWidth >= 768 ? window.innerHeight : 0;
+      setPlateArea(prev => (prev.width === width && prev.height === height ? prev : { width, height }));
+    };
+
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    window.addEventListener('resize', measure);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, []);
+
+  const metrics = React.useMemo(
+    () => computePlateMetrics(plateType, plateArea.width, plateArea.height),
+    [plateType, plateArea.width, plateArea.height]
+  );
+
   const [savedPlates, setSavedPlates] = useState<{ [key: string]: SavedPlate }>({});
   const [showLoadModal, setShowLoadModal] = useState(false);
   const [showSaveModal, setShowSaveModal] = useState(false);
@@ -155,6 +254,13 @@ const AssayPlateDesigner = () => {
 
   // Version/changelog state
   const [isChangelogOpen, setIsChangelogOpen] = useState(false);
+
+  // Design / compound-list / Echo export panels. All three require a 96- or
+  // 384-well plate, which is what the randomizer and Echo exporter support.
+  const [showDesignModal, setShowDesignModal] = useState(false);
+  const [showCompoundImport, setShowCompoundImport] = useState(false);
+  const [showEchoExport, setShowEchoExport] = useState(false);
+  const [importedCompounds, setImportedCompounds] = useState<CompoundEntry[]>([]);
   const changelogRef = useRef<HTMLDivElement | null>(null);
   const appVersion = packageJson.version as string;
 
@@ -956,6 +1062,39 @@ const AssayPlateDesigner = () => {
     }
   };
 
+  /** The randomizer and Echo exporter only support 96- and 384-well formats. */
+  const isEchoFormat = plateType === 96 || plateType === 384;
+
+  /**
+   * Apply a generated design. Plate 1 replaces the current layout; any further
+   * replicate plates are stored as saved configurations so they are not lost,
+   * since the designer only holds one plate at a time.
+   */
+  const applyGeneratedDesign = (
+    wellsByPlate: Record<string, Well>[],
+    meta: { seed: string; config: unknown }
+  ) => {
+    if (!wellsByPlate.length) return;
+
+    saveToHistory(wells);
+    setWells(wellsByPlate[0]);
+    saveToHistory(wellsByPlate[0]);
+    setSelection(null);
+
+    if (wellsByPlate.length > 1) {
+      const extras = { ...savedPlates };
+      wellsByPlate.slice(1).forEach((plateWells, i) => {
+        extras[`${meta.seed} P${i + 2}`] = { plateType, wells: plateWells };
+      });
+      setSavedPlates(extras);
+      if (typeof window !== 'undefined') {
+        localStorage.setItem('savedPlates', JSON.stringify(extras));
+      }
+    }
+
+    setShowDesignModal(false);
+  };
+
   const saveConfiguration = () => {
     if (!newPlateName) {
       setShowSaveModal(true);
@@ -983,7 +1122,7 @@ const AssayPlateDesigner = () => {
   };
 
   return (
-    <div className="p-2 md:p-6 max-w-full md:max-w-6xl mx-auto select-none overflow-x-auto">
+    <div className={`p-2 md:p-6 mx-auto select-none ${plateType === 384 ? 'max-w-full md:max-w-[92rem]' : 'max-w-full md:max-w-6xl'}`}>
       {/* Version badge + changelog dropdown */}
       <div className="fixed right-2 bottom-3 md:bottom-auto md:top-2 z-40" ref={changelogRef}>
         <button
@@ -1147,6 +1286,37 @@ const AssayPlateDesigner = () => {
             <Calculator className="w-4 h-4 mr-1" /> Titration
           </button>
 
+          <button
+            onClick={() => setShowDesignModal(true)}
+            disabled={!isEchoFormat}
+            className="flex items-center px-4 py-2 bg-indigo-600 text-white rounded hover:bg-indigo-700 text-sm disabled:opacity-40 disabled:cursor-not-allowed"
+            title={isEchoFormat
+              ? 'Generate a blocked, row/column-balanced, edge-aware randomized design'
+              : 'Randomized design requires a 96- or 384-well plate'}
+          >
+            <LayoutGrid className="w-4 h-4 mr-1" /> Design
+          </button>
+
+          <button
+            onClick={() => setShowCompoundImport(true)}
+            className="flex items-center px-4 py-2 bg-teal-600 text-white rounded hover:bg-teal-700 text-sm"
+            title="Import a compound list (CSV/TSV) for Echo cherry picking"
+          >
+            <FlaskConical className="w-4 h-4 mr-1" />
+            Compounds{importedCompounds.length > 0 ? ` (${importedCompounds.length})` : ''}
+          </button>
+
+          <button
+            onClick={() => setShowEchoExport(true)}
+            disabled={!isEchoFormat}
+            className="flex items-center px-4 py-2 bg-purple-600 text-white rounded hover:bg-purple-700 text-sm disabled:opacity-40 disabled:cursor-not-allowed"
+            title={isEchoFormat
+              ? 'Build and export an Echo Cherry Pick transfer list'
+              : 'Echo export requires a 96- or 384-well plate'}
+          >
+            <Droplets className="w-4 h-4 mr-1" /> Echo Export
+          </button>
+
           <label className="flex items-center space-x-1 cursor-pointer text-sm">
             <input
               type="checkbox"
@@ -1234,47 +1404,52 @@ const AssayPlateDesigner = () => {
         </div>
       </div>
 
-      <div className="relative overflow-auto">
-        <div 
+      {/* Plate. The wrapper is the measured element: it is always exactly as
+          wide as the page container allows, and the grid inside is sized to fit
+          it, so there is never horizontal scrolling. */}
+      <div ref={plateAreaRef} className="relative w-full">
+        <div
           ref={plateRef}
           className="inline-block"
           onMouseLeave={handleMouseUp}
         >
-         <div 
-          className="absolute top-0 left-0 w-8 md:w-10 h-8 md:h-10 bg-gray-200 hover:bg-gray-300 flex items-center justify-center cursor-pointer z-10"
-          onClick={() => {
-            const { rows, cols } = PLATE_CONFIGURATIONS[plateType];
-            if (selection && getSelectedWells().length > 0) {
-              setSelection(null);
-            } else {
-              let startRow = 0, endRow = rows - 1, startCol = 0, endCol = cols - 1;
-              if (edgeEffectEnabled) {
-                startRow = 1; endRow = rows - 2;
-                startCol = 1; endCol = cols - 2;
-              }
-              if (startRow <= endRow && startCol <= endCol) {
-                setSelection({
-                  fixed: { row: startRow, col: startCol },
-                  moving: { row: endRow, col: endCol }
-                });
-              } else {
-                 setSelection(null);
-              }
-            }
-          }}
-        >
-          ☐
-        </div> 
           <div className="flex">
-            <div className="w-8 md:w-10 h-8 md:h-10" />
+            <div
+              className="flex-none bg-gray-200 hover:bg-gray-300 flex items-center justify-center cursor-pointer leading-none"
+              style={{ width: metrics.header, height: metrics.header, fontSize: metrics.headerFont }}
+              title="Select or clear the whole plate"
+              onClick={() => {
+                const { rows, cols } = PLATE_CONFIGURATIONS[plateType];
+                if (selection && getSelectedWells().length > 0) {
+                  setSelection(null);
+                } else {
+                  let startRow = 0, endRow = rows - 1, startCol = 0, endCol = cols - 1;
+                  if (edgeEffectEnabled) {
+                    startRow = 1; endRow = rows - 2;
+                    startCol = 1; endCol = cols - 2;
+                  }
+                  if (startRow <= endRow && startCol <= endCol) {
+                    setSelection({
+                      fixed: { row: startRow, col: startCol },
+                      moving: { row: endRow, col: endCol }
+                    });
+                  } else {
+                    setSelection(null);
+                  }
+                }
+              }}
+            >
+              &#9744;
+            </div>
             {Array.from({length: PLATE_CONFIGURATIONS[plateType].cols}).map((_, colIndex) => (
               <div
                 key={colIndex}
-                className={`${getWellSize(plateType).width} h-8 md:h-10 flex items-center justify-center text-sm md:text-base font-semibold ${
+                className={`flex-none flex items-center justify-center font-semibold leading-none ${
                   edgeEffectEnabled && (colIndex === 0 || colIndex === PLATE_CONFIGURATIONS[plateType].cols - 1)
                   ? 'bg-gray-200 cursor-not-allowed'
                   : 'cursor-pointer hover:bg-gray-100'
                 }`}
+                style={{ width: metrics.well, height: metrics.header, fontSize: metrics.headerFont }}
                 onClick={() => handleColumnSelect(colIndex)}
               >
                 {colIndex + 1}
@@ -1285,11 +1460,12 @@ const AssayPlateDesigner = () => {
           {Array.from({length: PLATE_CONFIGURATIONS[plateType].rows}).map((_, rowIndex) => (
             <div key={rowIndex} className="flex">
               <div
-                className={`w-8 md:w-10 ${getWellSize(plateType).height} flex items-center justify-center text-sm md:text-base font-semibold ${
+                className={`flex-none flex items-center justify-center font-semibold leading-none ${
                   edgeEffectEnabled && (rowIndex === 0 || rowIndex === PLATE_CONFIGURATIONS[plateType].rows - 1)
                   ? 'bg-gray-200 cursor-not-allowed'
                   : 'cursor-pointer hover:bg-gray-100'
                 }`}
+                style={{ width: metrics.header, height: metrics.well, fontSize: metrics.headerFont }}
                 onClick={() => handleRowSelect(rowIndex)}
               >
                 {String.fromCharCode(65 + rowIndex)}
@@ -1301,14 +1477,24 @@ const AssayPlateDesigner = () => {
                 const isSelected = !isUnusable && getSelectedWells().includes(wellId);
                 const baseBgColor = well.compound ? getCompoundColor(well.compound, well.concentration, wells) : 'white';
                 const finalBgColor = isUnusable ? 'rgb(229 231 235)' : baseBgColor;
+                // Always available on hover -- this is the graceful degradation
+                // when the well is too small to render its text.
+                const wellTitle = [
+                  wellId,
+                  isUnusable ? 'excluded (edge effect)' : '',
+                  well.cellType,
+                  well.compound,
+                  well.concentration ? `${well.concentration} ${well.concentrationUnits || ''}`.trim() : ''
+                ].filter(Boolean).join(' \u00b7 ');
 
                 return (
                   <div
                     key={`${rowIndex}-${colIndex}`}
-                    className={`${getWellSize(plateType).width} ${getWellSize(plateType).height} border border-gray-300 relative overflow-hidden ${
+                    className={`flex-none border border-gray-300 relative overflow-hidden ${
                       isUnusable ? 'cursor-not-allowed' : 'cursor-pointer'
                     }`}
-                    style={{ backgroundColor: finalBgColor }}
+                    style={{ width: metrics.well, height: metrics.well, backgroundColor: finalBgColor }}
+                    title={wellTitle}
                     onMouseDown={(e) => handleMouseDown(rowIndex, colIndex, e)}
                     onMouseMove={() => handleMouseMove(rowIndex, colIndex)}
                     onMouseUp={handleMouseUp}
@@ -1317,15 +1503,21 @@ const AssayPlateDesigner = () => {
                       <div className="absolute inset-0 bg-blue-500 opacity-30 pointer-events-none" />
                     )}
                     {isUnusable && (
-                       <div className="absolute inset-0 flex items-center justify-center text-gray-500 text-xl pointer-events-none">
+                       <div
+                         className="absolute inset-0 flex items-center justify-center text-gray-500 leading-none pointer-events-none"
+                         style={{ fontSize: Math.max(8, Math.round(metrics.well * 0.5)) }}
+                       >
                          X
                        </div>
                     )}
-                    {!isUnusable && (
-                      <div className="absolute inset-0 p-0.5 md:p-1 text-xs md:text-sm overflow-hidden pointer-events-none">
-                        {plateType < 384 && well.cellType && <span className="block truncate font-medium">{well.cellType}</span>}
+                    {!isUnusable && metrics.showCompound && (
+                      <div
+                        className="absolute inset-0 overflow-hidden pointer-events-none leading-tight"
+                        style={{ padding: metrics.wellPad, fontSize: metrics.wellFont }}
+                      >
+                        {metrics.showCellType && well.cellType && <span className="block truncate font-medium">{well.cellType}</span>}
                         {well.compound && <span className="block truncate font-semibold">{well.compound}</span>}
-                        {plateType < 384 && well.concentration && (
+                        {metrics.showConcentration && well.concentration && (
                           <span className="block truncate">
                             {well.concentration} {well.concentrationUnits}
                           </span>
@@ -1591,6 +1783,46 @@ const AssayPlateDesigner = () => {
                 Done
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {showDesignModal && isEchoFormat && (
+        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-start justify-center z-50 p-4 overflow-y-auto">
+          <div className="bg-white rounded-lg w-full max-w-5xl my-4">
+            <RandomizationPanel
+              plateType={plateType}
+              availableCompounds={Array.from(uniqueCompounds)}
+              onApply={applyGeneratedDesign}
+              onClose={() => setShowDesignModal(false)}
+            />
+          </div>
+        </div>
+      )}
+
+      {showCompoundImport && (
+        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-start justify-center z-50 p-4 overflow-y-auto">
+          <div className="bg-white rounded-lg w-full max-w-5xl my-4">
+            <CompoundImportPanel
+              onImport={(compounds) => {
+                setImportedCompounds(compounds);
+                setShowCompoundImport(false);
+              }}
+              onClose={() => setShowCompoundImport(false)}
+            />
+          </div>
+        </div>
+      )}
+
+      {showEchoExport && isEchoFormat && (
+        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-start justify-center z-50 p-4 overflow-y-auto">
+          <div className="bg-white rounded-lg w-full max-w-5xl my-4">
+            <EchoExportPanel
+              plateType={plateType}
+              wells={wells}
+              compounds={importedCompounds}
+              onClose={() => setShowEchoExport(false)}
+            />
           </div>
         </div>
       )}
