@@ -6,6 +6,17 @@ export type ChangelogEntry = {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: "0.4.0",
+    date: "2026-08-25",
+    changes: [
+      "New Run Template: configure an entire run — plate, compounds, doses, Echo limits, backfill, pick-list columns, and randomized design — from one JSON file instead of clicking through every panel",
+      "Download a documented worked example, a blank starting point, or a capture of the current settings; every field is documented in the file so it can be filled in by an LLM",
+      "Uploaded templates are validated before anything is applied, reporting unknown keys, out-of-range values, and invalid options by dotted path",
+      "The canonical template is served at /assay-plate-design-template.json so it can be fetched by URL",
+      "Echo Export panel gained a 'Run template JSON' download that captures the form as a reusable template",
+    ],
+  },
+  {
     version: "0.3.0",
     date: "2026-08-21",
     changes: [

@@ -1,7 +1,7 @@
 "use client"
 
 import React, { useState, useRef, useEffect, useCallback } from 'react';
-import { Save, FileDown, Upload, Trash, Calculator, Shuffle, FileUp, Share2, Copy, Check, X, LayoutGrid, FlaskConical, Droplets } from 'lucide-react';
+import { Save, FileDown, Upload, Trash, Calculator, Shuffle, FileUp, Share2, Copy, Check, X, LayoutGrid, FlaskConical, Droplets, FileJson } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { TitrationCalculator } from '../lib/titration_calculation';
 import { createShareUrl, parseShareUrl, getNotationStats } from '../lib/plate-notation';
@@ -11,7 +11,16 @@ import { CHANGELOG } from '../lib/changelog';
 import RandomizationPanel from './RandomizationPanel';
 import CompoundImportPanel from './CompoundImportPanel';
 import EchoExportPanel from './EchoExportPanel';
+import DesignTemplatePanel from './DesignTemplatePanel';
 import type { CompoundEntry } from '../lib/compound-import';
+import type { EchoRunParameters } from '../lib/echo-export';
+import {
+  templateToCompoundEntries,
+  templateToEchoParameters,
+  type DesignTemplate,
+  type TemplateExport,
+  type TemplateRandomization,
+} from '../lib/design-template';
 
 const clamp = (value: number, min: number, max: number) => Math.min(Math.max(value, min), max);
 
@@ -261,6 +270,15 @@ const AssayPlateDesigner = () => {
   const [showCompoundImport, setShowCompoundImport] = useState(false);
   const [showEchoExport, setShowEchoExport] = useState(false);
   const [importedCompounds, setImportedCompounds] = useState<CompoundEntry[]>([]);
+
+  // Run template. Applying one pre-loads the Design and Echo Export panels,
+  // which read these on mount, so the panels stay the single place that owns
+  // their own form state.
+  const [showTemplateModal, setShowTemplateModal] = useState(false);
+  const [templateName, setTemplateName] = useState('');
+  const [templateParams, setTemplateParams] = useState<EchoRunParameters | null>(null);
+  const [templateExport, setTemplateExport] = useState<TemplateExport | null>(null);
+  const [templateRandomization, setTemplateRandomization] = useState<TemplateRandomization | null>(null);
   const changelogRef = useRef<HTMLDivElement | null>(null);
   const appVersion = packageJson.version as string;
 
@@ -1095,6 +1113,30 @@ const AssayPlateDesigner = () => {
     setShowDesignModal(false);
   };
 
+  /**
+   * Adopt every setting in a validated run template.
+   *
+   * The template is the single source for the plate format, the compound list,
+   * and the parameters the Design and Echo Export panels open with; those two
+   * panels are only mounted while their modal is open, so they pick the new
+   * values up the next time they are opened.
+   */
+  const applyDesignTemplate = (template: DesignTemplate) => {
+    setPlateType(template.plate.format);
+    setTemplateParams(templateToEchoParameters(template));
+    setTemplateExport(template.export);
+    setTemplateRandomization(template.randomization);
+    setTemplateName(template.meta.name || 'untitled template');
+
+    // An empty compound list means "keep what is loaded", so a template can
+    // carry only instrument settings without wiping an imported CSV.
+    if (template.compounds.length > 0) {
+      setImportedCompounds(templateToCompoundEntries(template));
+    }
+
+    setShowTemplateModal(false);
+  };
+
   const saveConfiguration = () => {
     if (!newPlateName) {
       setShowSaveModal(true);
@@ -1284,6 +1326,15 @@ const AssayPlateDesigner = () => {
             className="flex items-center px-4 py-2 bg-yellow-500 text-white rounded hover:bg-yellow-600 text-sm"
           >
             <Calculator className="w-4 h-4 mr-1" /> Titration
+          </button>
+
+          <button
+            onClick={() => setShowTemplateModal(true)}
+            className="flex items-center px-4 py-2 bg-slate-600 text-white rounded hover:bg-slate-700 text-sm"
+            title="Configure the whole run from a single JSON template file"
+          >
+            <FileJson className="w-4 h-4 mr-1" />
+            Template{templateName ? ' ✓' : ''}
           </button>
 
           <button
@@ -1793,6 +1844,7 @@ const AssayPlateDesigner = () => {
             <RandomizationPanel
               plateType={plateType}
               availableCompounds={Array.from(uniqueCompounds)}
+              initialConfig={templateRandomization ?? undefined}
               onApply={applyGeneratedDesign}
               onClose={() => setShowDesignModal(false)}
             />
@@ -1821,7 +1873,23 @@ const AssayPlateDesigner = () => {
               plateType={plateType}
               wells={wells}
               compounds={importedCompounds}
+              initialParams={templateParams ?? undefined}
+              initialExport={templateExport ?? undefined}
               onClose={() => setShowEchoExport(false)}
+            />
+          </div>
+        </div>
+      )}
+
+      {showTemplateModal && (
+        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-start justify-center z-50 p-4 overflow-y-auto">
+          <div className="bg-white rounded-lg w-full max-w-4xl my-4">
+            <DesignTemplatePanel
+              plateType={isEchoFormat ? plateType : 384}
+              currentParams={templateParams ?? undefined}
+              currentCompounds={importedCompounds}
+              onApply={applyDesignTemplate}
+              onClose={() => setShowTemplateModal(false)}
             />
           </div>
         </div>

@@ -16,6 +16,28 @@ bun dev
 
 Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
 
+## Run Templates
+
+Instead of clicking through every drop-down, a whole run can be specified in one
+JSON file: plate format, compound list, dose series, Echo transfer limits, DMSO
+backfill, pick-list columns, and the randomized-design parameters.
+
+- Click **Template** in the toolbar to download a documented example, a blank
+  starting point, or a capture of the current settings — then upload a filled-in
+  file to configure the app in one step.
+- The canonical template is served at
+  [`/assay-plate-design-template.json`](public/assay-plate-design-template.json),
+  so it can be fetched by URL and handed to an LLM. Every field is documented
+  inside the file, in the `_docs` block, including its allowed values.
+- Uploads are validated before anything is applied: unknown keys, out-of-range
+  values, and invalid enum members are reported by dotted path rather than
+  silently dropped.
+
+The source of truth is `src/lib/design-template.example.json`; `npm run build`
+copies it to `public/`, and `runDesignTemplateSelfChecks()` (exposed under
+"Show template self-checks" in the panel) asserts that it stays in agreement
+with the parser and the application defaults.
+
 ## Runtime Notes
 
 - Internal short links use server routes: `/api/shorten` and `/s/[id]`.

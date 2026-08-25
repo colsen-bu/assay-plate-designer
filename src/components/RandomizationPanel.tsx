@@ -44,12 +44,18 @@ import type {
   TreatmentSpec,
   Verdict
 } from '@/lib/plate-randomization-types';
+import type { TemplateRandomization } from '@/lib/design-template';
 
 /** Props contract. The panel owns no app state. */
 export interface RandomizationPanelProps {
   plateType: 96 | 384;
   /** Compounds/treatments already present in the plate, if the parent wants to seed the list. */
   availableCompounds?: string[];
+  /**
+   * Configuration to open with, supplied when a run template has been applied.
+   * Absent, or with `enabled: false`, the panel starts from its own defaults.
+   */
+  initialConfig?: TemplateRandomization;
   /** Called when the user accepts a generated layout. wellsByPlate[i] maps wellId -> Well for plate i. */
   onApply: (wellsByPlate: Record<string, Well>[], meta: { seed: string; config: unknown }) => void;
   onClose?: () => void;
@@ -139,6 +145,28 @@ interface ControlDraft {
   compound: string;
 }
 
+/**
+ * Render a template treatment back into the textarea's `label * N` grammar, so
+ * a templated list stays editable in the same box as a hand-typed one.
+ */
+function formatTreatmentLine(t: { label: string; wellsPerPlate?: number }): string {
+  return t.wellsPerPlate ? `${t.label} * ${t.wellsPerPlate}` : t.label;
+}
+
+/** Adapt a template control to the panel's editable draft shape. */
+function toControlDraft(
+  c: { label: string; kind: ControlKind; wellsPerPlate: number; compound?: string },
+  i: number
+): ControlDraft {
+  return {
+    key: `c${i + 1}`,
+    label: c.label,
+    kind: c.kind,
+    wellsPerPlate: c.wellsPerPlate,
+    compound: c.compound || c.label
+  };
+}
+
 function defaultControls(): ControlDraft[] {
   return [
     { key: 'c1', label: 'Positive control', kind: 'positive', wellsPerPlate: 8, compound: 'POS' },
@@ -192,36 +220,50 @@ function VerdictBadge({ verdict }: { verdict: Verdict }) {
 export function RandomizationPanel({
   plateType,
   availableCompounds,
+  initialConfig,
   onApply,
   onClose
 }: RandomizationPanelProps) {
   const dims = PLATE_CONFIGURATIONS[plateType];
 
+  /** Template settings, honoured only when the template asked for them. */
+  const preset = initialConfig?.enabled ? initialConfig : undefined;
+
   // --- Configuration state ------------------------------------------------
   const [treatmentText, setTreatmentText] = useState<string>(() =>
-    (availableCompounds ?? []).filter(Boolean).join('\n')
+    preset?.treatments.length
+      ? preset.treatments.map(formatTreatmentLine).join('\n')
+      : (availableCompounds ?? []).filter(Boolean).join('\n')
   );
-  const [plates, setPlates] = useState(1);
-  const [replicateStrategy, setReplicateStrategy] = useState<ReplicateStrategy>('reoptimized');
-  const [blockModeIncomplete, setBlockModeIncomplete] = useState(false);
-  const [treatmentsPerPlate, setTreatmentsPerPlate] = useState(4);
+  const [plates, setPlates] = useState(preset?.plates ?? 1);
+  const [replicateStrategy, setReplicateStrategy] = useState<ReplicateStrategy>(
+    preset?.replicateStrategy ?? 'reoptimized'
+  );
+  const [blockModeIncomplete, setBlockModeIncomplete] = useState(preset?.blockMode === 'incomplete');
+  const [treatmentsPerPlate, setTreatmentsPerPlate] = useState(preset?.treatmentsPerPlate ?? 4);
 
-  const [controls, setControls] = useState<ControlDraft[]>(defaultControls);
-  const [controlPlacement, setControlPlacement] = useState<ControlPlacement>('interleaved');
-  const [controlsAvoidEdge, setControlsAvoidEdge] = useState(false);
-  const [varyControlPositions, setVaryControlPositions] = useState(false);
+  const [controls, setControls] = useState<ControlDraft[]>(() =>
+    preset?.controls.length ? preset.controls.map(toControlDraft) : defaultControls()
+  );
+  const [controlPlacement, setControlPlacement] = useState<ControlPlacement>(
+    preset?.controlPlacement ?? 'interleaved'
+  );
+  const [controlsAvoidEdge, setControlsAvoidEdge] = useState(preset?.controlsAvoidEdge ?? false);
+  const [varyControlPositions, setVaryControlPositions] = useState(preset?.varyControlPositions ?? false);
 
-  const [edgeMode, setEdgeMode] = useState<EdgeMode>('both');
-  const [edgeRingDepth, setEdgeRingDepth] = useState(1);
-  const [dispenseOrder, setDispenseOrder] = useState<DispenseOrder>('column-major');
-  const [seedDesign, setSeedDesign] = useState<SeedDesign>('cyclic-latin');
+  const [edgeMode, setEdgeMode] = useState<EdgeMode>(preset?.edgeMode ?? 'both');
+  const [edgeRingDepth, setEdgeRingDepth] = useState(preset?.edgeRingDepth ?? 1);
+  const [dispenseOrder, setDispenseOrder] = useState<DispenseOrder>(preset?.dispenseOrder ?? 'column-major');
+  const [seedDesign, setSeedDesign] = useState<SeedDesign>(preset?.seedDesign ?? 'cyclic-latin');
 
-  const [iterations, setIterations] = useState<number | ''>('');
-  const [restarts, setRestarts] = useState(3);
-  const [weights, setWeights] = useState<CostWeights>({ ...DEFAULT_COST_WEIGHTS });
+  const [iterations, setIterations] = useState<number | ''>(() =>
+    typeof preset?.annealing.iterations === 'number' ? preset.annealing.iterations : ''
+  );
+  const [restarts, setRestarts] = useState(preset?.annealing.restarts ?? 3);
+  const [weights, setWeights] = useState<CostWeights>(() => ({ ...(preset?.weights ?? DEFAULT_COST_WEIGHTS) }));
   const [showWeights, setShowWeights] = useState(false);
 
-  const [seed, setSeed] = useState<string>(() => generateSeed());
+  const [seed, setSeed] = useState<string>(() => preset?.seed || generateSeed());
 
   // --- Result state -------------------------------------------------------
   const [result, setResult] = useState<RandomizationResult | null>(null);
@@ -264,6 +306,9 @@ export function RandomizationPanel({
       blockMode: blockModeIncomplete ? 'incomplete' : 'complete',
       treatmentsPerPlate,
       replicateStrategy,
+      // No UI control for these two; a run template is the only way to set them.
+      excludedWells: preset?.excludedWells ?? [],
+      fillEmptyWells: preset?.fillEmptyWells ?? false,
       weights,
       annealing: {
         iterations: iterations === '' ? 'auto' : iterations,
@@ -289,6 +334,7 @@ export function RandomizationPanel({
     blockModeIncomplete,
     treatmentsPerPlate,
     replicateStrategy,
+    preset,
     weights,
     iterations,
     restarts

@@ -12,10 +12,11 @@
  * arrive as props.
  */
 
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Download,
+  FileJson,
   FileText,
   Info,
   Settings2,
@@ -53,6 +54,13 @@ import {
   type EchoIssue,
   type EchoRunParameters,
 } from '@/lib/echo-export';
+import {
+  TEMPLATE_FILENAME,
+  createTemplateFromState,
+  downloadTemplateFile,
+  serializeDesignTemplate,
+  type TemplateExport,
+} from '@/lib/design-template';
 
 export interface EchoExportPanelProps {
   /** Destination plate format currently selected in the designer. */
@@ -64,6 +72,13 @@ export interface EchoExportPanelProps {
   wells?: Record<string, Well>;
   /** Compound list imported through `CompoundImportPanel`. */
   compounds?: CompoundEntry[];
+  /**
+   * Run parameters to open with, supplied when a run template has been applied.
+   * Absent, the panel starts from `createDefaultEchoParameters(plateType)`.
+   */
+  initialParams?: EchoRunParameters;
+  /** File-level export choices to open with, from the same template. */
+  initialExport?: TemplateExport;
   /** Optional close handler; when supplied a Close button is rendered. */
   onClose?: () => void;
 }
@@ -113,25 +128,55 @@ function IssueRow({ issue }: { issue: EchoIssue }) {
  *
  * @param props See {@link EchoExportPanelProps}.
  */
-export const EchoExportPanel: React.FC<EchoExportPanelProps> = ({ plateType, wells, compounds, onClose }) => {
+export const EchoExportPanel: React.FC<EchoExportPanelProps> = ({
+  plateType,
+  wells,
+  compounds,
+  initialParams,
+  initialExport,
+  onClose,
+}) => {
   const compoundList = useMemo(() => compounds ?? [], [compounds]);
   const hasLayout = useMemo(
     () => Object.values(wells ?? {}).some((w) => w && w.compound && String(w.compound).trim()),
     [wells]
   );
 
-  const [sourceMode, setSourceMode] = useState<SourceMode>('compounds');
-  const [params, setParams] = useState<EchoRunParameters>(() => createDefaultEchoParameters(plateType));
-  const [barcodeText, setBarcodeText] = useState('');
-  const [excludedText, setExcludedText] = useState('');
-  const [presetKey, setPresetKey] = useState<string>('standard');
-  const [customColumns, setCustomColumns] = useState<EchoColumnKey[]>(ECHO_COLUMN_PRESETS.standard.columns);
-  const [filePrefix, setFilePrefix] = useState('echo_cherry_pick');
+  // A template may ask for 'layout', but that mode is unusable until the plate
+  // actually holds compounds, so fall back rather than starting in a dead mode.
+  const [sourceMode, setSourceMode] = useState<SourceMode>(() =>
+    initialExport?.sourceMode === 'layout' && hasLayout ? 'layout' : 'compounds'
+  );
+  const [params, setParams] = useState<EchoRunParameters>(() => {
+    const base = initialParams ?? createDefaultEchoParameters(plateType);
+    // A template applied before the designer's plate format was changed would
+    // otherwise build a pick list for the wrong format while the read-only
+    // field above shows the new one. The designer's format wins.
+    if (base.destinationPlateType === plateType) return base;
+    return {
+      ...base,
+      destinationPlateType: plateType,
+      destinationPlateTypeName: DEFAULT_DESTINATION_PLATE_TYPES[plateType],
+      destinationWellVolume: plateType === 384 ? 40 : 200,
+    };
+  });
+  const [barcodeText, setBarcodeText] = useState(() => (initialParams?.destinationPlateBarcodes ?? []).join(', '));
+  const [excludedText, setExcludedText] = useState(() => (initialParams?.excludedWells ?? []).join(', '));
+  const [presetKey, setPresetKey] = useState<string>(() => initialExport?.columnPreset ?? 'standard');
+  const [customColumns, setCustomColumns] = useState<EchoColumnKey[]>(
+    () => initialExport?.columns ?? ECHO_COLUMN_PRESETS.standard.columns
+  );
+  const [filePrefix, setFilePrefix] = useState(() => initialExport?.filePrefix ?? 'echo_cherry_pick');
   const [showColumnConfig, setShowColumnConfig] = useState(false);
-  const [volumeHeaderUnit, setVolumeHeaderUnit] = useState(false);
+  const [volumeHeaderUnit, setVolumeHeaderUnit] = useState(() => initialExport?.volumeHeaderIncludesUnit ?? false);
 
-  // Keep destination plate format in sync with the designer's plate type.
-  React.useEffect(() => {
+  // Keep destination plate format in sync with the designer's plate type, but
+  // only when it actually changes: on mount the parameters already agree, and
+  // resetting them here would overwrite the values a run template supplied.
+  const lastPlateType = useRef(plateType);
+  useEffect(() => {
+    if (lastPlateType.current === plateType) return;
+    lastPlateType.current = plateType;
     setParams((p) => ({
       ...p,
       destinationPlateType: plateType,
@@ -199,6 +244,20 @@ export const EchoExportPanel: React.FC<EchoExportPanelProps> = ({ plateType, wel
     } else {
       downloadTextFile(`${base}_summary.txt`, serializeTransferSummary(result, effectiveParams), 'text/plain;charset=utf-8');
     }
+  };
+
+  /**
+   * Capture the form as it stands into a run template, so a configuration that
+   * was arrived at by clicking can be saved, edited, and replayed.
+   */
+  const downloadAsTemplate = () => {
+    const template = createTemplateFromState({
+      params: effectiveParams,
+      compounds: compoundList,
+      export: { sourceMode, columnPreset: presetKey, columns, filePrefix, volumeHeaderIncludesUnit: volumeHeaderUnit },
+      meta: { name: filePrefix, description: 'Captured from the Echo export panel.' },
+    });
+    downloadTemplateFile(`${filePrefix || 'echo_cherry_pick'}_${TEMPLATE_FILENAME}`, serializeDesignTemplate(template));
   };
 
   const toggleColumn = (key: EchoColumnKey) => {
@@ -945,6 +1004,15 @@ export const EchoExportPanel: React.FC<EchoExportPanelProps> = ({ plateType, wel
             >
               <FileText className="w-4 h-4" aria-hidden="true" />
               Summary TXT
+            </button>
+            <button
+              type="button"
+              onClick={downloadAsTemplate}
+              className="flex items-center gap-1 px-3 py-2 rounded bg-gray-200 text-sm hover:bg-gray-300"
+              title="Save every setting on this form as a reusable run template"
+            >
+              <FileJson className="w-4 h-4" aria-hidden="true" />
+              Run template JSON
             </button>
           </div>
         </div>

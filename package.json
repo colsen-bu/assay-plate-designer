@@ -1,10 +1,10 @@
 {
   "name": "assay-plate-designer",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "scripts": {
     "dev": "next dev --turbopack",
-    "build": "node scripts/generate-sitemap.mjs && next build",
+    "build": "node scripts/generate-sitemap.mjs && node scripts/copy-design-template.mjs && next build",
     "start": "next start",
     "lint": "next lint"
   },
