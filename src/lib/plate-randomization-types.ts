@@ -120,7 +120,17 @@ export interface WellPayload {
   titrationId?: string;
 }
 
-/** A randomized treatment (compound / condition / dose group). */
+/**
+ * A randomized treatment: one *level* of the design, meaning one thing that can
+ * occupy a well.
+ *
+ * A dose–response curve is **not** one treatment. It is a {@link TreatmentGroup}
+ * of several treatments — one per dose point — that share a `groupId`. Modelling
+ * a curve as a single level would let the engine balance the compound across the
+ * plate while leaving the doses inside it free to line up with a row, a column
+ * or the dispense order, which is exactly the artifact a randomized design is
+ * supposed to remove.
+ */
 export interface TreatmentSpec extends WellPayload {
   /** Stable identifier, unique across treatments and controls. */
   id: string;
@@ -131,7 +141,50 @@ export interface TreatmentSpec extends WellPayload {
    * split the assignable wells as evenly as possible across all treatments.
    */
   wellsPerPlate?: number;
+  /**
+   * Group this treatment belongs to, typically one dose–response curve. Every
+   * treatment sharing a `groupId` is kept, blocked and balanced together.
+   * Omitted treatments each form their own single-member group.
+   */
+  groupId?: string;
+  /** Display label for the group. Defaults to the group id. */
+  groupLabel?: string;
+  /**
+   * Ordinal of this treatment inside its group — the dose step, 0 for the top
+   * dose. Drives the dose-gradient cost term, which stops a curve's doses from
+   * running monotonically down a row, a column or the dispense sequence.
+   */
+  groupOrder?: number;
 }
+
+/**
+ * A set of treatments that belong together — the engine's model of one dose
+ * response curve. Derived from the treatments' `groupId`, never supplied
+ * directly, and part of the resolved config so the grouping is auditable.
+ */
+export interface TreatmentGroup {
+  id: string;
+  label: string;
+  /** Treatment ids in this group, ordered by `groupOrder`. */
+  treatmentIds: string[];
+  /** True when the group has more than one member, i.e. it is a real curve. */
+  isCurve: boolean;
+}
+
+/**
+ * How the members of a treatment group are distributed over the plates.
+ *
+ * - `free`                 no group constraint; plate allocation is per
+ *                          treatment, which is the pre-group behaviour.
+ * - `keep-together`        a group is allocated to a plate as a unit: a curve
+ *                          is either entirely on a plate or entirely absent.
+ *                          Only bites when `blockMode` is `incomplete`.
+ * - `split-across-plates`  each plate carries one well per dose, and the
+ *                          replication of the curve *is* the plate series —
+ *                          "repeat the curve on another plate". Replicate
+ *                          numbering follows the plate index.
+ */
+export type GroupPlacement = 'free' | 'keep-together' | 'split-across-plates';
 
 /**
  * A control. Control wells are FIXED: chosen once by the placement planner and
@@ -164,6 +217,19 @@ export interface CostWeights {
   dispenseOrder: number;
   /** Excess above-chance agreement with already-generated replicate plates. */
   crossPlateDecorrelation: number;
+  /**
+   * χ²-style imbalance of *group* counts across rows, columns, blocks and the
+   * edge ring. Balancing the dose levels individually does not by itself keep a
+   * whole curve from clustering in one corner; this term does.
+   */
+  groupBalance: number;
+  /**
+   * Mean squared correlation, within each group, between dose step and the
+   * positional covariates (row, column, edge distance, dispense order). Zero
+   * means the dose ordering carries no spatial information — the property that
+   * makes a plate gradient wash out of the fitted curve instead of tilting it.
+   */
+  doseGradient: number;
 }
 
 /** Simulated-annealing controls. */
@@ -203,6 +269,16 @@ export interface ResolvedRandomizationConfig {
   blockMode: BlockMode;
   /** Treatments per plate when `blockMode === 'incomplete'`. */
   treatmentsPerPlate: number;
+  /** Derived from `treatments[].groupId`; one entry per distinct group. */
+  groups: TreatmentGroup[];
+  /** How group members are spread over the plates. */
+  groupPlacement: GroupPlacement;
+  /**
+   * Groups per plate when `blockMode === 'incomplete'` and `groupPlacement` is
+   * `keep-together`. Takes the place of `treatmentsPerPlate`, which counts
+   * individual dose levels and so cannot express "four curves per plate".
+   */
+  groupsPerPlate: number;
   replicateStrategy: ReplicateStrategy;
   /** Coarse grid used by the block-balance term. */
   blockGrid: PlateDimensions;
@@ -257,6 +333,47 @@ export interface ImbalanceStat {
   normalized: number;
   /** Largest |observed − expected| over all cells. */
   maxCellDeviation: number;
+  verdict: Verdict;
+}
+
+/**
+ * Whether one group's dose ordering carries positional information.
+ *
+ * `r` is the Pearson correlation between a well's dose step and a positional
+ * covariate, over just the wells belonging to this group. |r| ≈ 0 is the goal:
+ * a plate gradient then adds noise to the fitted curve rather than shifting it,
+ * because the gradient is uncorrelated with dose.
+ */
+export interface DoseGradientStat {
+  covariate: 'row' | 'column' | 'edgeDistance' | 'dispenseOrder';
+  label: string;
+  /** Pearson r of dose step against the covariate, in [-1, 1]. */
+  r: number;
+  /** Number of wells the correlation is computed over. */
+  n: number;
+  /** Two-sided p-value of r under the null of no association. */
+  pValue: number;
+  verdict: Verdict;
+}
+
+/** Everything needed to defend one dose–response curve's layout on a plate. */
+export interface GroupDiagnostics {
+  groupId: string;
+  label: string;
+  /** Treatments (dose levels) of this group present on the plate. */
+  levelCount: number;
+  /** Wells this group occupies on the plate. */
+  wellCount: number;
+  /** Dose step vs row / column / edge distance / dispense order. */
+  doseGradients: DoseGradientStat[];
+  /** χ²-style imbalance of this group's wells across rows. */
+  rowBalance: ImbalanceStat;
+  /** χ²-style imbalance of this group's wells across columns. */
+  columnBalance: ImbalanceStat;
+  /** Fraction of the plate's rows this group reaches. */
+  rowCoverage: number;
+  /** Fraction of the plate's columns this group reaches. */
+  columnCoverage: number;
   verdict: Verdict;
 }
 
@@ -339,6 +456,8 @@ export interface PlateDiagnostics {
   rowSpread: { index: number; label: string; min: number; max: number }[];
   columnSpread: { index: number; label: string; min: number; max: number }[];
   controlSpacing: ControlSpacingStat[];
+  /** One entry per multi-level treatment group (dose curve) on this plate. */
+  groups: GroupDiagnostics[];
   cost: CostBreakdown;
   verdict: Verdict;
 }
@@ -356,6 +475,18 @@ export interface PlatePairAgreement {
   verdict: Verdict;
 }
 
+/** How one treatment group is spread over the plate series. */
+export interface GroupPlateCoverage {
+  groupId: string;
+  label: string;
+  /** Plate indices this group appears on. */
+  plates: number[];
+  /** Wells per plate, indexed by plate. 0 where the group is absent. */
+  wellsPerPlate: number[];
+  /** True when every dose level of the group is present on every plate it uses. */
+  completeOnEveryPlate: boolean;
+}
+
 /** Verification that replicate plates do not alias the same spatial artifact. */
 export interface CrossPlateDiagnostics {
   pairs: PlatePairAgreement[];
@@ -363,6 +494,8 @@ export interface CrossPlateDiagnostics {
   maxKappa: number;
   /** Mean, over treatments, of the fraction of plates a treatment appears on. */
   meanTreatmentReplication: number;
+  /** Per-group plate coverage — how the curves were spread over the series. */
+  groupCoverage: GroupPlateCoverage[];
   verdict: Verdict;
 }
 

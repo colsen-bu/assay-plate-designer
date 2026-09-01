@@ -209,6 +209,14 @@ export const DesignTemplatePanel: React.FC<DesignTemplatePanelProps> = ({
         value: `${params.minTransferVolumeNl}–${params.maxTransferVolumeNl} nL, ${params.dropletVolumeNl} nL droplet`,
       },
       {
+        label: 'Intermediate dilution',
+        value: t.intermediate.enabled
+          ? `${t.intermediate.prepMode === 'echo' ? 'Echo-built' : 'off-instrument'} · ` +
+            `${t.intermediate.prepVolume} ${t.intermediate.prepVolumeUnits}/well in ${t.intermediate.plateType} · ` +
+            `up to ${t.intermediate.maxTiersPerCompound} tiers/compound`
+          : 'off — out-of-range doses are rejected',
+      },
+      {
         label: 'Backfill',
         value: t.backfill.enabled
           ? `${t.backfill.targetVolume} ${t.backfill.targetVolumeUnits} of ${t.backfill.sampleId}`
@@ -218,7 +226,25 @@ export const DesignTemplatePanel: React.FC<DesignTemplatePanelProps> = ({
       {
         label: 'Randomized design',
         value: t.randomization.enabled
-          ? `${t.randomization.plates} plate(s), ${t.randomization.treatments.length} treatment(s), ${t.randomization.controls.length} control set(s)`
+          ? `${t.randomization.plates} plate(s), ` +
+            (t.randomization.doseCurves.enabled
+              ? `curves from ${t.randomization.doseCurves.compounds.length || t.compounds.length} compound(s) × dose series`
+              : `${t.randomization.treatments.length} treatment(s)`) +
+            `, ${t.randomization.controls.length} control set(s)`
+          : 'not pre-loaded',
+      },
+      {
+        label: 'Dose curves',
+        value: t.randomization.enabled
+          ? t.randomization.groupPlacement === 'split-across-plates'
+            ? 'one replicate per plate (repeat on another plate)'
+            : t.randomization.groupPlacement === 'keep-together'
+              ? `whole curves per plate${
+                  t.randomization.blockMode === 'incomplete'
+                    ? `, ${t.randomization.groupsPerPlate} per plate`
+                    : ''
+                }`
+              : 'no curve constraint'
           : 'not pre-loaded',
       },
     ];

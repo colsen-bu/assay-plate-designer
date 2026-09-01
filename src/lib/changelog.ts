@@ -6,6 +6,20 @@ export type ChangelogEntry = {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: "0.5.0",
+    date: "2026-08-31",
+    changes: [
+      "Dose series wider than one stock now run: the exporter plans the intermediate dilution plates automatically, picking the fewest dilution tiers that bring every out-of-range dose back inside an executable transfer window, and cascading tier to tier when one step cannot span the fold",
+      "A separate 'Intermediate prep' pick list builds those plates before the assay run, with an intermediate map CSV and a µL bench worksheet for plates made off-instrument",
+      "Downstream concentrations are computed from the concentration each intermediate well actually reaches after droplet rounding, and preparation draws are charged against the stock well before any assay transfer is committed",
+      "The Design panel now models a dose-response curve as one condition per dose point instead of one per compound: switch the treatment source to 'Dose curves' and the list is generated from the compounds and the run's dose series",
+      "New cost terms keep a whole curve spread across rows, columns and blocks, and drive the correlation between dose step and plate position to zero, so a plate gradient adds noise to a fitted curve rather than tilting its EC50",
+      "Curve placement across plates is explicit: repeat the whole curve on every plate, repeat one replicate per plate, or switch the curve constraint off — incomplete blocking allocates whole curves, never a truncated one",
+      "Per-curve diagnostics report dose-vs-position correlation, plate reach, and how each curve was spread over the plate series",
+      "Run templates gained an 'intermediate' section and dose-curve generation, so a full dose-response run is expressible in one file",
+    ],
+  },
+  {
     version: "0.4.0",
     date: "2026-08-25",
     changes: [

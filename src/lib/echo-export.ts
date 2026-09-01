@@ -36,220 +36,65 @@ import {
   splitValueAndUnit,
 } from './compound-import';
 import { PLATE_CONFIGURATIONS } from './types';
+import {
+  DEFAULT_DEAD_VOLUME_UL,
+  DEFAULT_DESTINATION_PLATE_TYPES,
+  DEFAULT_MAX_TRANSFER_NL,
+  DEFAULT_MIN_TRANSFER_NL,
+  ECHO_DROPLET_VOLUME_NL,
+  computeRawTransferVolumeNl,
+  concentrationToMolar,
+  convertConcentration,
+  fix,
+  formatVolumeNl,
+  isDropletMultiple,
+  molarToUnit,
+  nanolitersToUnit,
+  roundToDroplet,
+  volumeToNanoliters,
+} from './echo-units';
+import {
+  type DilutionDemand,
+  type IntermediateDilutionConfig,
+  type IntermediateDilutionPlan,
+  createDefaultIntermediateDilutionConfig,
+  demandKey,
+  emptyDilutionPlan,
+  planIntermediateDilutions,
+  summarizeDilutionPlan,
+} from './intermediate-dilution';
 
 /* -------------------------------------------------------------------------- */
-/* Instrument constants                                                        */
+/* Instrument constants and unit math                                          */
 /* -------------------------------------------------------------------------- */
 
-/**
- * Echo droplet quantum in nanolitres. Every transfer volume must be an integer
- * multiple of this. 2.5 nL is the standard 525/550/555/650 droplet; some 5xx
- * configurations use 25 nL for aqueous surveys — it is configurable per run.
+/*
+ * These live in `./echo-units` so that `./intermediate-dilution` can use them
+ * without importing this module (which imports the planner in turn). They are
+ * re-exported here unchanged, so `@/lib/echo-export` remains the single import
+ * site for callers.
  */
-export const ECHO_DROPLET_VOLUME_NL = 2.5;
+export {
+  ECHO_DROPLET_VOLUME_NL,
+  DEFAULT_MIN_TRANSFER_NL,
+  DEFAULT_MAX_TRANSFER_NL,
+  ECHO_SOURCE_PLATE_TYPES,
+  DEFAULT_DESTINATION_PLATE_TYPES,
+  DESTINATION_PLATE_TYPE_SUGGESTIONS,
+  DEFAULT_DEAD_VOLUME_UL,
+  DEFAULT_MAX_WELL_VOLUME_UL,
+  lookupPlateTypeDefault,
+  concentrationToMolar,
+  molarToUnit,
+  convertConcentration,
+  volumeToNanoliters,
+  nanolitersToUnit,
+  roundToDroplet,
+  isDropletMultiple,
+  formatVolumeNl,
+  computeRawTransferVolumeNl,
+} from './echo-units';
 
-/** Smallest transfer the instrument can make: one droplet. */
-export const DEFAULT_MIN_TRANSFER_NL = ECHO_DROPLET_VOLUME_NL;
-
-/**
- * Default per-transfer ceiling. This is a *site policy* number, not a hardware
- * limit — the Echo happily dispenses larger volumes as many droplets. It is
- * exposed in the UI so a site can raise it or enable `splitLargeTransfers`.
- */
-export const DEFAULT_MAX_TRANSFER_NL = 1000;
-
-/** Common Echo source plate / fluid type identifiers. */
-export const ECHO_SOURCE_PLATE_TYPES = [
-  '384PP_AQ_BP',
-  '384PP_AQ_BP2',
-  '384PP_AQ_CP',
-  '384PP_AQ_GP2',
-  '384PP_DMSO',
-  '384PP_DMSO2',
-  '384PP_Plus_AQ_BP',
-  '384PP_Plus_GPSA',
-  '384LDV_AQ_B2',
-  '384LDV_AQ_GP',
-  '384LDV_DMSO',
-  '384LDV_DMSO2',
-  '6RES_AQ_BP',
-  '6RES_AQ_BP2',
-] as const;
-
-/**
- * Default destination plate type names by plate format. These are Echo plate
- * library names and **vary by site and software version** — confirm them
- * against the plate list in your Echo software before running a pick list.
- */
-export const DEFAULT_DESTINATION_PLATE_TYPES: Record<96 | 384, string> = {
-  96: '96_Greiner_781201',
-  384: '384_Greiner_781201',
-};
-
-/** Suggested destination plate type names offered in the UI. */
-export const DESTINATION_PLATE_TYPE_SUGGESTIONS: Record<96 | 384, string[]> = {
-  96: ['96_Greiner_781201', '96well_Corning3596', 'Greiner_96_655090', 'Custom'],
-  384: [
-    '384_Greiner_781201',
-    '384_Corning_3570',
-    '384LDV_Plus_AQ_SP',
-    '1536LDV_AQ_SP',
-    'Custom',
-  ],
-};
-
-/** Default source dead volume by fluid type family, in µL. */
-export const DEFAULT_DEAD_VOLUME_UL: Record<string, number> = {
-  '384PP': 15,
-  '384LDV': 2.5,
-  '6RES': 250,
-};
-
-/* -------------------------------------------------------------------------- */
-/* Unit math                                                                   */
-/* -------------------------------------------------------------------------- */
-
-const CONCENTRATION_TO_MOLAR: Record<ConcentrationUnit, number> = {
-  M: 1,
-  mM: 1e-3,
-  'µM': 1e-6,
-  nM: 1e-9,
-  pM: 1e-12,
-};
-
-const VOLUME_TO_NL: Record<VolumeUnit, number> = {
-  L: 1e9,
-  mL: 1e6,
-  'µL': 1e3,
-  nL: 1,
-};
-
-/**
- * Convert a concentration to molar (mol/L).
- *
- * @param value Numeric magnitude.
- * @param unit Canonical concentration unit.
- */
-export function concentrationToMolar(value: number, unit: ConcentrationUnit): number {
-  return value * CONCENTRATION_TO_MOLAR[unit];
-}
-
-/**
- * Convert a molar concentration into the requested unit.
- *
- * @param molar Concentration in mol/L.
- * @param unit Target unit.
- */
-export function molarToUnit(molar: number, unit: ConcentrationUnit): number {
-  return molar / CONCENTRATION_TO_MOLAR[unit];
-}
-
-/**
- * Convert a concentration between two units.
- *
- * @param value Numeric magnitude in `from`.
- * @param from Source unit.
- * @param to Target unit.
- */
-export function convertConcentration(value: number, from: ConcentrationUnit, to: ConcentrationUnit): number {
-  return molarToUnit(concentrationToMolar(value, from), to);
-}
-
-/**
- * Convert a volume to nanolitres.
- *
- * @param value Numeric magnitude.
- * @param unit Canonical volume unit.
- */
-export function volumeToNanoliters(value: number, unit: VolumeUnit): number {
-  return value * VOLUME_TO_NL[unit];
-}
-
-/**
- * Convert nanolitres into the requested volume unit.
- *
- * @param nl Volume in nanolitres.
- * @param unit Target unit.
- */
-export function nanolitersToUnit(nl: number, unit: VolumeUnit): number {
-  return nl / VOLUME_TO_NL[unit];
-}
-
-/** Round to a fixed number of decimals, killing binary-float dust. */
-function fix(value: number, decimals = 6): number {
-  const f = Math.pow(10, decimals);
-  return Math.round(value * f) / f;
-}
-
-/**
- * Quantise a volume to the Echo droplet size.
- *
- * @param nl Desired volume in nanolitres.
- * @param dropletNl Droplet quantum, default {@link ECHO_DROPLET_VOLUME_NL}.
- * @param mode `nearest` (default), `down` (never overshoot), or `up`.
- * @returns A volume that is an exact multiple of `dropletNl`.
- */
-export function roundToDroplet(
-  nl: number,
-  dropletNl: number = ECHO_DROPLET_VOLUME_NL,
-  mode: 'nearest' | 'down' | 'up' = 'nearest'
-): number {
-  if (!Number.isFinite(nl) || dropletNl <= 0) return 0;
-  const droplets = nl / dropletNl;
-  const n =
-    mode === 'down' ? Math.floor(fix(droplets, 9)) : mode === 'up' ? Math.ceil(fix(droplets, 9)) : Math.round(fix(droplets, 9));
-  return fix(n * dropletNl, 6);
-}
-
-/**
- * True when a volume is an exact multiple of the droplet quantum.
- *
- * @param nl Volume in nanolitres.
- * @param dropletNl Droplet quantum.
- */
-export function isDropletMultiple(nl: number, dropletNl: number = ECHO_DROPLET_VOLUME_NL): boolean {
-  if (dropletNl <= 0) return false;
-  return Math.abs(fix(nl / dropletNl, 6) - Math.round(fix(nl / dropletNl, 6))) < 1e-6;
-}
-
-/**
- * Format a nanolitre volume for display / CSV output. Integers stay integers;
- * droplet fractions keep one decimal place.
- *
- * @param nl Volume in nanolitres.
- */
-export function formatVolumeNl(nl: number): string {
-  const rounded = fix(nl, 3);
-  return Number.isInteger(rounded) ? String(rounded) : String(fix(rounded, 2));
-}
-
-/**
- * Core Echo volume equation, unit-safe.
- *
- * `transferVolume = (targetConc × destinationVolume) / sourceConc`
- *
- * @param targetConcentration Desired final concentration in the destination well.
- * @param targetUnits Units of `targetConcentration`.
- * @param destinationVolume Final assay volume in the destination well.
- * @param destinationVolumeUnits Units of `destinationVolume`.
- * @param sourceConcentration Stock concentration in the source well.
- * @param sourceUnits Units of `sourceConcentration`.
- * @returns Required transfer volume in nanolitres, before droplet rounding.
- */
-export function computeRawTransferVolumeNl(
-  targetConcentration: number,
-  targetUnits: ConcentrationUnit,
-  destinationVolume: number,
-  destinationVolumeUnits: VolumeUnit,
-  sourceConcentration: number,
-  sourceUnits: ConcentrationUnit
-): number {
-  const targetM = concentrationToMolar(targetConcentration, targetUnits);
-  const sourceM = concentrationToMolar(sourceConcentration, sourceUnits);
-  if (!(sourceM > 0)) return Number.POSITIVE_INFINITY;
-  const destNl = volumeToNanoliters(destinationVolume, destinationVolumeUnits);
-  return (targetM * destNl) / sourceM;
-}
 
 /* -------------------------------------------------------------------------- */
 /* Run parameters                                                              */
@@ -347,6 +192,13 @@ export interface EchoRunParameters {
   concentrationTolerancePercent: number;
   /** Warn when transferred volume exceeds this fraction of the well volume (vehicle load). */
   maxVehicleFractionPercent: number;
+  /**
+   * Automatic intermediate dilution plates. The Echo dilutes only by varying
+   * transfer volume, so a dose series wider than `maxTransfer / minTransfer`
+   * cannot come off one stock; when enabled, the low end of each curve is
+   * routed through pre-diluted wells planned by `./intermediate-dilution`.
+   */
+  intermediateDilution: IntermediateDilutionConfig;
 }
 
 /**
@@ -399,6 +251,7 @@ export function createDefaultEchoParameters(plateType: 96 | 384 = 384): EchoRunP
     sampleIdSource: 'compoundId',
     concentrationTolerancePercent: 5,
     maxVehicleFractionPercent: 1,
+    intermediateDilution: createDefaultIntermediateDilutionConfig(),
   };
 }
 
@@ -464,8 +317,13 @@ export interface EchoTransfer {
   /** Sample ID / Sample Name column value. */
   sampleId: string;
   sampleName?: string;
-  /** `compound` rows come from the compound list; `backfill` rows are vehicle. */
-  kind: 'compound' | 'backfill';
+  /**
+   * `compound` rows come from the compound list and `backfill` rows are vehicle;
+   * both belong to the assay pick list. `intermediate-prep` and
+   * `intermediate-diluent` rows build an intermediate dilution plate and belong
+   * to the *preparation* pick list, which runs first.
+   */
+  kind: 'compound' | 'backfill' | 'intermediate-prep' | 'intermediate-diluent';
   compoundId?: string;
   /** Stock concentration of the source well, for the survey file. */
   sourceConcentration?: number;
@@ -536,6 +394,10 @@ export interface EchoSummary {
   totalTransfers: number;
   compoundTransfers: number;
   backfillTransfers: number;
+  /** Transfers in the intermediate-plate preparation run, not the assay run. */
+  preparationTransfers: number;
+  /** Physical wells prepared across all intermediate dilution plates. */
+  intermediateWells: number;
   totalVolumeNl: number;
   destinationPlates: DestinationPlateSummary[];
   sourceWells: SourceWellUsage[];
@@ -549,6 +411,14 @@ export interface EchoSummary {
 export interface EchoPickListResult {
   /** Valid, executable transfers — the only rows written to the pick list CSV. */
   transfers: EchoTransfer[];
+  /**
+   * Transfers that build the intermediate dilution plate(s). These are a
+   * *separate* Echo run and must be executed, mixed and spun before
+   * `transfers`. Empty when no intermediate plate was needed.
+   */
+  preparationTransfers: EchoTransfer[];
+  /** The dilution plan behind `preparationTransfers`; `active: false` when unused. */
+  dilutionPlan: IntermediateDilutionPlan;
   /** Transfers that were computed but are not executable. Never exported. */
   rejected: RejectedTransfer[];
   issues: EchoIssue[];
@@ -846,13 +716,83 @@ function assemblePickList(
     return u;
   };
 
+  // Intermediate dilution ----------------------------------------------------
+  // The Echo can only reach concentrations inside one transfer window per
+  // stock, so any dose below that window is routed through a pre-diluted well.
+  // Planning happens here, from the fully expanded plan list, because the
+  // volume each intermediate well must supply depends on how many destination
+  // wells draw from it.
+  const demands = new Map<string, DilutionDemand>();
+  for (const plan of plans) {
+    const k = demandKey(plan.compound.key, plan.dose.concentration, plan.dose.units);
+    const existing = demands.get(k);
+    if (existing) existing.wellCount += 1;
+    else
+      demands.set(k, {
+        compound: plan.compound,
+        concentration: plan.dose.concentration,
+        units: plan.dose.units,
+        wellCount: 1,
+      });
+  }
+  const dilutionPlan =
+    params.intermediateDilution.enabled && plans.length > 0
+      ? planIntermediateDilutions(Array.from(demands.values()), params)
+      : emptyDilutionPlan();
+  issues.push(...dilutionPlan.issues);
+
+  // Preparation draws come out of the same physical wells as the assay
+  // transfers, so they are booked against the volume budget before anything
+  // else is committed.
+  if (dilutionPlan.prepTransfers.length > 0) {
+    const stockByWell = new Map<string, CompoundEntry>();
+    for (const plan of plans) {
+      const w = normalizeWellId(plan.compound.sourceWell, params.wellFormat) ?? plan.compound.sourceWell;
+      stockByWell.set(usageKey(plan.compound.sourcePlateBarcode, w), plan.compound);
+    }
+    for (const t of dilutionPlan.prepTransfers) {
+      const src = stockByWell.get(usageKey(t.sourcePlateBarcode, t.sourceWell));
+      const stockNl =
+        src && src.stockVolume !== undefined && src.stockVolumeUnits
+          ? volumeToNanoliters(src.stockVolume, src.stockVolumeUnits)
+          : t.kind === 'intermediate-diluent' && params.intermediateDilution.diluent.wellVolume > 0
+            ? volumeToNanoliters(
+                params.intermediateDilution.diluent.wellVolume,
+                params.intermediateDilution.diluent.wellVolumeUnits
+              )
+            : undefined;
+      const pu = ensureUsage(
+        t.sourcePlateBarcode,
+        t.sourcePlateType,
+        t.sourceWell,
+        src?.compoundId ?? t.compoundId ?? t.sampleId,
+        stockNl
+      );
+      pu.transferCount += 1;
+      pu.totalVolumeNl = fix(pu.totalVolumeNl + t.transferVolumeNl, 3);
+    }
+  }
+
+  /** Round-robin cursor over the wells of a tier that has more than one. */
+  const dilutionCursor = new Map<string, number>();
+
   // Compound transfers -------------------------------------------------------
   /** Total compound volume already placed into each destination well. */
   const destVolumeUsed = new Map<string, number>();
   const destKey = (barcode: string, well: string) => `${barcode}|${well}`;
 
   for (const plan of plans) {
-    const { compound, dose, replicate } = plan;
+    const { dose, replicate } = plan;
+    // Draw from the planned intermediate well when this dose has one, so every
+    // volume below is computed from the concentration actually achieved there.
+    const demandK = demandKey(plan.compound.key, dose.concentration, dose.units);
+    const pool = dilutionPlan.sourceByDemand.get(demandK);
+    let compound = plan.compound;
+    if (pool && pool.length > 0) {
+      const c = dilutionCursor.get(demandK) ?? 0;
+      compound = pool[c % pool.length];
+      dilutionCursor.set(demandK, c + 1);
+    }
     const sourcePlateType = compound.sourcePlateType || params.defaultSourcePlateType;
     const sourceWell = normalizeWellId(compound.sourceWell, params.wellFormat) ?? compound.sourceWell;
     const stockNl =
@@ -918,7 +858,10 @@ function assemblePickList(
       );
       reject(
         'below-min-transfer',
-        `${compound.compoundId} → ${plan.destinationWell}: ${dose.concentration} ${dose.units} needs ${formatVolumeNl(rawNl)} nL, below the ${minNl} nL minimum. Lowest achievable dose from this stock is ${fix(minConc, 4)} ${dose.units} — use an intermediate dilution plate.`
+        `${compound.compoundId} → ${plan.destinationWell}: ${dose.concentration} ${dose.units} needs ${formatVolumeNl(rawNl)} nL, below the ${minNl} nL minimum. Lowest achievable dose from this source is ${fix(minConc, 4)} ${dose.units} — ` +
+          (params.intermediateDilution.enabled
+            ? 'automatic intermediate dilution could not reach it; raise the tier limit or the intermediate prep volume.'
+            : 'enable automatic intermediate dilution plates, or supply a pre-diluted source.')
       );
       continue;
     }
@@ -1179,6 +1122,8 @@ function assemblePickList(
     totalTransfers: transfers.length,
     compoundTransfers: transfers.filter((t) => t.kind === 'compound').length,
     backfillTransfers: transfers.filter((t) => t.kind === 'backfill').length,
+    preparationTransfers: dilutionPlan.prepTransfers.length,
+    intermediateWells: dilutionPlan.tiers.reduce((n, t) => n + t.wells.length, 0),
     totalVolumeNl: fix(
       transfers.reduce((s, t) => s + t.transferVolumeNl, 0),
       3
@@ -1191,7 +1136,15 @@ function assemblePickList(
     warningCount: issues.filter((i) => i.level === 'warning').length,
   };
 
-  return { transfers, rejected, issues, summary, destinationPlateBarcodes: barcodes };
+  return {
+    transfers,
+    preparationTransfers: dilutionPlan.prepTransfers,
+    dilutionPlan,
+    rejected,
+    issues,
+    summary,
+    destinationPlateBarcodes: barcodes,
+  };
 }
 
 /**
@@ -1551,10 +1504,30 @@ export function serializeTransferSummary(result: EchoPickListResult, params: Ech
         : 'disabled'
     }`
   );
+  L.push(
+    `  Intermediate plates      : ${
+      params.intermediateDilution.enabled
+        ? `${params.intermediateDilution.prepMode === 'echo' ? 'Echo-built' : 'prepared off-instrument'}, ` +
+          `${params.intermediateDilution.prepVolume} ${params.intermediateDilution.prepVolumeUnits} per well ` +
+          `in ${params.intermediateDilution.plateType}, up to ${params.intermediateDilution.maxTiersPerCompound} tiers/compound`
+        : 'disabled'
+    }`
+  );
   L.push('');
+
+  const dilutionLines = summarizeDilutionPlan(result.dilutionPlan);
+  if (dilutionLines.length > 0) {
+    L.push(...dilutionLines);
+    L.push('');
+  }
 
   L.push('TOTALS');
   L.push(`  Transfers written : ${result.summary.totalTransfers} (${result.summary.compoundTransfers} compound, ${result.summary.backfillTransfers} backfill)`);
+  if (result.summary.preparationTransfers > 0) {
+    L.push(
+      `  Preparation run   : ${result.summary.preparationTransfers} transfers into ${result.summary.intermediateWells} intermediate well(s) — run first`
+    );
+  }
   L.push(`  Total volume      : ${formatVolumeNl(result.summary.totalVolumeNl)} nL (${fix(result.summary.totalVolumeNl / 1000, 3)} µL)`);
   L.push(`  Rejected transfers: ${result.summary.rejectedCount}`);
   L.push(`  Errors / warnings : ${result.summary.errorCount} / ${result.summary.warningCount}`);
@@ -1757,8 +1730,12 @@ export function runEchoExportSelfChecks(): SelfCheckResult[] {
     },
   ];
 
+  const defaults = createDefaultEchoParameters(384);
+  // Base parameters with automatic dilution OFF: these checks pin the direct
+  // transfer path, where an out-of-range dose is rejected rather than routed.
   const params: EchoRunParameters = {
-    ...createDefaultEchoParameters(384),
+    ...defaults,
+    intermediateDilution: { ...defaults.intermediateDilution, enabled: false },
     destinationPlateBarcodes: ['ASSAY001'],
     destinationWellVolume: 40,
     destinationWellVolumeUnits: 'µL',
@@ -1853,6 +1830,123 @@ export function runEchoExportSelfChecks(): SelfCheckResult[] {
   // --- survey csv ---
   const survey = serializeSurveyCsv(result, params);
   out.push(check('survey has one row per used destination well', survey.trim().split('\r\n').length === 8 + 1, String(survey.trim().split('\r\n').length)));
+
+  // --- intermediate dilution -----------------------------------------------
+  // The same run as above, with automatic dilution on: the four doses that were
+  // rejected as below-minimum must now execute through a planned intermediate.
+  const dilResult = buildPickList(compounds, {
+    ...params,
+    intermediateDilution: { ...defaults.intermediateDilution, enabled: true },
+  });
+  out.push(
+    check(
+      'intermediate dilution rescues the out-of-range doses',
+      dilResult.transfers.length === 12 && dilResult.rejected.length === 0,
+      `${dilResult.transfers.length} transfers, ${dilResult.rejected.length} rejected`
+    )
+  );
+  out.push(
+    check(
+      'a preparation run is emitted for the intermediate plate',
+      dilResult.preparationTransfers.length > 0 &&
+        dilResult.dilutionPlan.tiers.length > 0 &&
+        dilResult.preparationTransfers.every(
+          (t) => t.kind === 'intermediate-prep' || t.kind === 'intermediate-diluent'
+        ),
+      `${dilResult.preparationTransfers.length} prep transfers, ${dilResult.dilutionPlan.tiers.length} tier(s)`
+    )
+  );
+  out.push(
+    check(
+      'preparation transfers are droplet-exact and sum to the prep volume',
+      dilResult.dilutionPlan.tiers.every(
+        (t) =>
+          isDropletMultiple(t.parentVolumeNl) &&
+          isDropletMultiple(t.diluentVolumeNl) &&
+          Math.abs(t.parentVolumeNl + t.diluentVolumeNl - t.prepVolumeNl) < 1e-6
+      ),
+      JSON.stringify(
+        dilResult.dilutionPlan.tiers.map((t) => [t.parentVolumeNl, t.diluentVolumeNl, t.prepVolumeNl])
+      )
+    )
+  );
+  {
+    // Doses drawn from an intermediate must be costed against the concentration
+    // the well actually reaches, not the nominal one it was aimed at.
+    const viaTier = dilResult.transfers.filter(
+      (t) => t.kind === 'compound' && t.sourcePlateBarcode.startsWith('INT')
+    );
+    const exact = viaTier.every((t) => {
+      const tier = dilResult.dilutionPlan.tiers.find(
+        (x) => x.plateBarcode === t.sourcePlateBarcode && x.wells.includes(t.sourceWell)
+      );
+      if (!tier) return false;
+      const expected = molarToUnit(
+        (concentrationToMolar(tier.achievedConcentration, tier.units) * t.transferVolumeNl) / 40000,
+        t.targetConcentrationUnits ?? 'µM'
+      );
+      return Math.abs(expected - (t.achievedConcentration ?? 0)) < 1e-6;
+    });
+    out.push(
+      check(
+        'achieved concentrations follow the intermediate well, not the nominal fold',
+        viaTier.length > 0 && exact,
+        `${viaTier.length} transfer(s) drawn from an intermediate`
+      )
+    );
+  }
+  {
+    // Building the intermediate draws real volume out of the stock well; that
+    // draw has to be visible in the source accounting.
+    const stock = dilResult.summary.sourceWells.find(
+      (u) => u.sourcePlateBarcode === 'SRC001' && u.sourceWell === 'A01'
+    );
+    const direct = dilResult.transfers
+      .filter((t) => t.sourcePlateBarcode === 'SRC001' && t.sourceWell === 'A01')
+      .reduce((sum, t) => sum + t.transferVolumeNl, 0);
+    const prep = dilResult.preparationTransfers
+      .filter((t) => t.sourcePlateBarcode === 'SRC001' && t.sourceWell === 'A01')
+      .reduce((sum, t) => sum + t.transferVolumeNl, 0);
+    out.push(
+      check(
+        'preparation draws are booked against the stock well',
+        !!stock && prep > 0 && Math.abs(stock.totalVolumeNl - (direct + prep)) < 1e-6,
+        `usage ${stock?.totalVolumeNl} nL = ${direct} nL assay + ${prep} nL prep`
+      )
+    );
+  }
+  {
+    // A curve far below the stock window needs more than one dilution step; the
+    // planner must cascade rather than give up.
+    const deep = buildPickList([compounds[0]], {
+      ...params,
+      replicates: 1,
+      intermediateDilution: { ...defaults.intermediateDilution, enabled: true },
+      dose: {
+        mode: 'titration',
+        units: 'µM',
+        fixedConcentrations: [],
+        startConcentration: 100,
+        dilutionFactor: 3,
+        steps: 10,
+      },
+    });
+    out.push(
+      check(
+        'a 10-point 3-fold curve from one stock executes end to end',
+        deep.transfers.filter((t) => t.kind === 'compound').length === 10 && deep.rejected.length === 0,
+        `${deep.transfers.filter((t) => t.kind === 'compound').length}/10 doses, ${deep.rejected.length} rejected`
+      )
+    );
+    out.push(
+      check(
+        'cascaded tiers are ordered by preparation pass',
+        deep.dilutionPlan.tiers.every((t, i, all) => i === 0 || t.stage >= all[i - 1].stage) &&
+          deep.dilutionPlan.stages >= 1,
+        `stages: ${deep.dilutionPlan.tiers.map((t) => t.stage).join(',')}`
+      )
+    );
+  }
 
   return out;
 }

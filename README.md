@@ -19,8 +19,9 @@ Open [http://localhost:3000](http://localhost:3000) with your browser to see the
 ## Run Templates
 
 Instead of clicking through every drop-down, a whole run can be specified in one
-JSON file: plate format, compound list, dose series, Echo transfer limits, DMSO
-backfill, pick-list columns, and the randomized-design parameters.
+JSON file: plate format, compound list, dose series, Echo transfer limits,
+intermediate dilution plates, DMSO backfill, pick-list columns, and the
+randomized-design parameters.
 
 - Click **Template** in the toolbar to download a documented example, a blank
   starting point, or a capture of the current settings — then upload a filled-in
@@ -37,6 +38,55 @@ The source of truth is `src/lib/design-template.example.json`; `npm run build`
 copies it to `public/`, and `runDesignTemplateSelfChecks()` (exposed under
 "Show template self-checks" in the panel) asserts that it stays in agreement
 with the parser and the application defaults.
+
+## Dose Series Wider Than One Stock
+
+The Echo dilutes by varying the transfer volume, so a single source well only
+reaches concentrations between one droplet and the vehicle ceiling — from a
+10 mM stock into 40 µL that is roughly 160-fold, or seven 2-fold steps. A
+10-point 3-fold curve does not fit.
+
+The exporter now plans the **intermediate dilution plates** that make it fit. It
+works out which doses fall below the stock's window, picks the fewest dilution
+tiers that bring them back inside it (cascading tier → tier when one step cannot
+span the fold), lays them out on an intermediate plate, and emits a **separate
+preparation pick list that runs first**. Downstream concentrations are computed
+from the concentration each intermediate well *actually* reaches after droplet
+rounding, not its nominal value, and preparation draws are charged against the
+stock well before any assay transfer is committed.
+
+Alongside the assay pick list you get `_intermediate_prep.csv` (build the plate),
+`_intermediate_map.csv` (what ended up in every intermediate well), and
+`_intermediate_worksheet.csv` (the same plate as µL bench instructions, for when
+the plate is made off-instrument). See
+[`docs/echo-export.md`](docs/echo-export.md) §2.5.
+
+## Dose Curves Are Not One Condition
+
+A dose–response curve is one condition *per dose point*. Treating a compound as a
+single randomized treatment balances the compound across the plate but leaves the
+doses inside it free to line up with a row, a column, or the dispense order —
+exactly the artifact randomization is supposed to remove.
+
+The design engine models a curve as a **treatment group**: every dose point is its
+own level, tagged with its curve and dose step. Two cost terms come with it —
+`groupBalance` spreads the whole curve over rows, columns, blocks and the edge
+ring, and `doseGradient` drives the correlation between dose step and position to
+zero, so a plate gradient adds noise to the fitted curve instead of tilting its
+EC50. Per-curve diagnostics report both.
+
+How a curve is spread over the plate series is explicit (`groupPlacement`):
+
+- **Repeat the whole curve on every plate** (`keep-together`) — with incomplete
+  blocking a plate carries whole curves, never a truncated one.
+- **Repeat on another plate** (`split-across-plates`) — each plate carries one
+  well per dose, and the plate series *is* the replication.
+- **No curve constraint** (`free`) — the pre-curve behaviour.
+
+In the Design panel, switch the treatment source to **Dose curves** and the list
+is generated from your compounds and the run's dose series. In a run template, set
+`randomization.doseCurves.enabled`. Ad-hoc conditions can be grouped by hand with
+a `[group]` prefix in the condition list.
 
 ## Runtime Notes
 

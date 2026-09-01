@@ -26,6 +26,7 @@ import { PLATE_CONFIGURATIONS, type Well } from '@/lib/types';
 import {
   COST_TERM_LABELS,
   DEFAULT_COST_WEIGHTS,
+  buildDoseCurveTreatments,
   generateSeed,
   randomizePlates,
   summarizeResult
@@ -38,6 +39,7 @@ import type {
   DispenseOrder,
   EdgeMode,
   RandomizationInput,
+  GroupPlacement,
   RandomizationResult,
   ReplicateStrategy,
   SeedDesign,
@@ -56,6 +58,12 @@ export interface RandomizationPanelProps {
    * Absent, or with `enabled: false`, the panel starts from its own defaults.
    */
   initialConfig?: TemplateRandomization;
+  /**
+   * The run's dose series, so the curve builder can pre-fill from the same
+   * concentrations the Echo export will use. Supplied when a run template has
+   * been applied.
+   */
+  initialDoseSeries?: { units: string; concentrations: number[] };
   /** Called when the user accepts a generated layout. wellsByPlate[i] maps wellId -> Well for plate i. */
   onApply: (wellsByPlate: Record<string, Well>[], meta: { seed: string; config: unknown }) => void;
   onClose?: () => void;
@@ -116,22 +124,41 @@ function slug(value: string): string {
 }
 
 /**
- * Parses the treatment textarea. One treatment per line; an optional
- * `* N` / `x N` suffix pins the number of wells per plate for that treatment.
+ * Parses the treatment textarea. One treatment per line:
+ *
+ * ```
+ * Compound A            plain condition
+ * Compound B * 8        pin 8 wells per plate
+ * [PEP-001] 10 uM * 4   member of the PEP-001 group, 4 wells per plate
+ * ```
+ *
+ * The optional `[group]` prefix ties several lines together into one dose
+ * curve, so the engine blocks and balances them as a unit while still
+ * randomizing the individual lines. Dose order follows the order of the lines.
  */
 function parseTreatments(text: string): TreatmentSpec[] {
+  const orderInGroup = new Map<string, number>();
   return text
     .split('\n')
     .map((line) => line.trim())
     .filter((line) => line.length > 0)
     .map((line, i) => {
-      const match = /^(.*?)\s*[*x×]\s*(\d+)\s*$/i.exec(line);
-      const label = (match ? match[1] : line).trim() || `Treatment ${i + 1}`;
+      const grouped = /^\[([^\]]+)\]\s*(.*)$/.exec(line);
+      const groupId = grouped ? grouped[1].trim() : '';
+      const rest = grouped ? grouped[2].trim() : line;
+      const match = /^(.*?)\s*[*x×]\s*(\d+)\s*$/i.exec(rest);
+      const label = (match ? match[1] : rest).trim() || `Treatment ${i + 1}`;
       const wellsPerPlate = match ? parseInt(match[2], 10) : undefined;
+      let groupOrder: number | undefined;
+      if (groupId) {
+        groupOrder = orderInGroup.get(groupId) ?? 0;
+        orderInGroup.set(groupId, groupOrder + 1);
+      }
       return {
         id: `t${i + 1}-${slug(label)}`,
         label,
-        compound: label,
+        compound: groupId || label,
+        ...(groupId ? { groupId, groupLabel: groupId, groupOrder } : {}),
         ...(wellsPerPlate !== undefined && wellsPerPlate > 0 ? { wellsPerPlate } : {})
       } satisfies TreatmentSpec;
     });
@@ -149,8 +176,9 @@ interface ControlDraft {
  * Render a template treatment back into the textarea's `label * N` grammar, so
  * a templated list stays editable in the same box as a hand-typed one.
  */
-function formatTreatmentLine(t: { label: string; wellsPerPlate?: number }): string {
-  return t.wellsPerPlate ? `${t.label} * ${t.wellsPerPlate}` : t.label;
+function formatTreatmentLine(t: { label: string; wellsPerPlate?: number; group?: string }): string {
+  const body = t.wellsPerPlate ? `${t.label} * ${t.wellsPerPlate}` : t.label;
+  return t.group ? `[${t.group}] ${body}` : body;
 }
 
 /** Adapt a template control to the panel's editable draft shape. */
@@ -221,6 +249,7 @@ export function RandomizationPanel({
   plateType,
   availableCompounds,
   initialConfig,
+  initialDoseSeries,
   onApply,
   onClose
 }: RandomizationPanelProps) {
@@ -241,6 +270,36 @@ export function RandomizationPanel({
   );
   const [blockModeIncomplete, setBlockModeIncomplete] = useState(preset?.blockMode === 'incomplete');
   const [treatmentsPerPlate, setTreatmentsPerPlate] = useState(preset?.treatmentsPerPlate ?? 4);
+
+  // --- Dose-curve mode ----------------------------------------------------
+  // A dose response is not one condition per compound: it is one condition per
+  // compound x dose. In curve mode the treatment list is generated from the
+  // compound list and the dose series, so every dose point is randomized on its
+  // own while the curve stays a unit for blocking and balance.
+  const [curveMode, setCurveMode] = useState(preset?.doseCurves.enabled ?? false);
+  const [curveCompoundText, setCurveCompoundText] = useState<string>(() =>
+    (preset?.doseCurves.compounds.length
+      ? preset.doseCurves.compounds
+      : (availableCompounds ?? []).filter(Boolean)
+    ).join('\n')
+  );
+  const [curveTopConcentration, setCurveTopConcentration] = useState<number>(
+    () => initialDoseSeries?.concentrations[0] ?? 10
+  );
+  const [curveFold, setCurveFold] = useState(3);
+  const [curveSteps, setCurveSteps] = useState(() => initialDoseSeries?.concentrations.length ?? 8);
+  const [curveUnits, setCurveUnits] = useState(() => initialDoseSeries?.units ?? 'µM');
+  const [curveWellsPerDose, setCurveWellsPerDose] = useState(preset?.doseCurves.wellsPerDose ?? 0);
+  const [curveCellType, setCurveCellType] = useState(preset?.doseCurves.cellType ?? '');
+  /** Explicit dose list from the applied template; edited values override it. */
+  const [curveUseTemplateDoses, setCurveUseTemplateDoses] = useState(
+    () => (initialDoseSeries?.concentrations.length ?? 0) > 0
+  );
+
+  const [groupPlacement, setGroupPlacement] = useState<GroupPlacement>(
+    preset?.groupPlacement ?? 'keep-together'
+  );
+  const [groupsPerPlate, setGroupsPerPlate] = useState(preset?.groupsPerPlate ?? 4);
 
   const [controls, setControls] = useState<ControlDraft[]>(() =>
     preset?.controls.length ? preset.controls.map(toControlDraft) : defaultControls()
@@ -273,7 +332,47 @@ export function RandomizationPanel({
   const [heatmapMode, setHeatmapMode] = useState<'treatment' | 'edge' | 'dispense'>('treatment');
   const [copied, setCopied] = useState(false);
 
-  const treatments = useMemo(() => parseTreatments(treatmentText), [treatmentText]);
+  /** Concentrations of the generated curve, highest first. */
+  const curveConcentrations = useMemo(() => {
+    if (curveUseTemplateDoses && initialDoseSeries?.concentrations.length) {
+      return initialDoseSeries.concentrations;
+    }
+    const steps = Math.max(1, Math.floor(curveSteps));
+    const factor = curveFold > 0 ? curveFold : 1;
+    return Array.from({ length: steps }, (_, i) =>
+      Number((curveTopConcentration * Math.pow(1 / factor, i)).toPrecision(12))
+    );
+  }, [curveUseTemplateDoses, initialDoseSeries, curveSteps, curveFold, curveTopConcentration]);
+
+  const curveCompounds = useMemo(
+    () =>
+      curveCompoundText
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean),
+    [curveCompoundText]
+  );
+
+  const listTreatments = useMemo(() => parseTreatments(treatmentText), [treatmentText]);
+  const curveTreatments = useMemo(
+    () =>
+      buildDoseCurveTreatments(
+        curveCompounds.map((compoundId) => ({
+          compoundId,
+          concentrations: curveConcentrations,
+          concentrationUnits: curveUnits,
+          ...(curveCellType ? { cellType: curveCellType } : {}),
+          ...(curveWellsPerDose > 0 ? { wellsPerDose: curveWellsPerDose } : {})
+        }))
+      ),
+    [curveCompounds, curveConcentrations, curveUnits, curveCellType, curveWellsPerDose]
+  );
+
+  const treatments = curveMode ? curveTreatments : listTreatments;
+  const curveCount = useMemo(
+    () => new Set(treatments.map((t) => t.groupId).filter(Boolean)).size,
+    [treatments]
+  );
 
   const controlSpecs: ControlSpec[] = useMemo(
     () =>
@@ -305,6 +404,8 @@ export function RandomizationPanel({
       seedDesign,
       blockMode: blockModeIncomplete ? 'incomplete' : 'complete',
       treatmentsPerPlate,
+      groupPlacement,
+      groupsPerPlate,
       replicateStrategy,
       // No UI control for these two; a run template is the only way to set them.
       excludedWells: preset?.excludedWells ?? [],
@@ -333,6 +434,8 @@ export function RandomizationPanel({
     seedDesign,
     blockModeIncomplete,
     treatmentsPerPlate,
+    groupPlacement,
+    groupsPerPlate,
     replicateStrategy,
     preset,
     weights,
@@ -424,25 +527,166 @@ export function RandomizationPanel({
       <div className="grid md:grid-cols-2 gap-3">
         <div className="space-y-3">
           <Section title="Treatments">
-            <Field
-              label="One per line. Add “* 8” to pin wells per plate."
-              hint={`${treatments.length} treatment(s) parsed.`}
-            >
-              <textarea
-                value={treatmentText}
-                onChange={(e) => setTreatmentText(e.target.value)}
-                rows={6}
-                placeholder={'Compound A\nCompound B * 8\nVehicle'}
-                className={`${inputClass} font-mono`}
-              />
-            </Field>
-            {availableCompounds && availableCompounds.length > 0 && (
+            <div className="flex gap-1 mb-1" role="tablist" aria-label="Treatment source">
               <button
-                onClick={() => setTreatmentText(availableCompounds.filter(Boolean).join('\n'))}
-                className="text-xs px-2 py-1 border rounded bg-white hover:bg-gray-100"
+                role="tab"
+                aria-selected={!curveMode}
+                onClick={() => setCurveMode(false)}
+                className={`text-xs px-2 py-1 rounded border ${
+                  curveMode ? 'bg-white hover:bg-gray-100' : 'bg-blue-600 text-white border-blue-600'
+                }`}
               >
-                Load {availableCompounds.length} compound(s) from plate
+                Condition list
               </button>
+              <button
+                role="tab"
+                aria-selected={curveMode}
+                onClick={() => setCurveMode(true)}
+                className={`text-xs px-2 py-1 rounded border ${
+                  curveMode ? 'bg-blue-600 text-white border-blue-600' : 'bg-white hover:bg-gray-100'
+                }`}
+              >
+                Dose curves
+              </button>
+            </div>
+
+            {curveMode ? (
+              <>
+                <p className="text-[11px] text-gray-500">
+                  Every compound below is expanded into one condition per dose point. The doses are
+                  randomized independently, while the curve stays a unit for blocking and balance —
+                  so a plate gradient adds noise to the fitted curve instead of tilting it.
+                </p>
+                <Field
+                  label="Compounds, one per line"
+                  hint={`${curveCompounds.length} curve(s) x ${curveConcentrations.length} dose(s) = ${treatments.length} condition(s).`}
+                >
+                  <textarea
+                    value={curveCompoundText}
+                    onChange={(e) => setCurveCompoundText(e.target.value)}
+                    rows={5}
+                    placeholder={'PEP-001\nPEP-002\nPEP-003'}
+                    className={`${inputClass} font-mono`}
+                  />
+                </Field>
+                {availableCompounds && availableCompounds.length > 0 && (
+                  <button
+                    onClick={() => setCurveCompoundText(availableCompounds.filter(Boolean).join('\n'))}
+                    className="text-xs px-2 py-1 border rounded bg-white hover:bg-gray-100"
+                  >
+                    Load {availableCompounds.length} compound(s) from plate
+                  </button>
+                )}
+                {initialDoseSeries && initialDoseSeries.concentrations.length > 0 && (
+                  <label className="flex items-center text-xs gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={curveUseTemplateDoses}
+                      onChange={(e) => setCurveUseTemplateDoses(e.target.checked)}
+                      className="h-3.5 w-3.5"
+                    />
+                    Use the run&rsquo;s dose series ({initialDoseSeries.concentrations.length} points,{' '}
+                    {initialDoseSeries.units})
+                  </label>
+                )}
+                {!curveUseTemplateDoses && (
+                  <div className="grid grid-cols-4 gap-2">
+                    <Field label="Top dose">
+                      <input
+                        type="number"
+                        step="any"
+                        min={0}
+                        value={curveTopConcentration}
+                        onChange={(e) => setCurveTopConcentration(Number(e.target.value) || 0)}
+                        className={inputClass}
+                      />
+                    </Field>
+                    <Field label="Units">
+                      <select
+                        value={curveUnits}
+                        onChange={(e) => setCurveUnits(e.target.value)}
+                        className={inputClass}
+                      >
+                        {['M', 'mM', 'µM', 'nM', 'pM'].map((u) => (
+                          <option key={u} value={u}>
+                            {u}
+                          </option>
+                        ))}
+                      </select>
+                    </Field>
+                    <Field label="Fold">
+                      <input
+                        type="number"
+                        step="any"
+                        min={1}
+                        value={curveFold}
+                        onChange={(e) => setCurveFold(Number(e.target.value) || 1)}
+                        className={inputClass}
+                      />
+                    </Field>
+                    <Field label="Points">
+                      <input
+                        type="number"
+                        min={1}
+                        max={32}
+                        value={curveSteps}
+                        onChange={(e) => setCurveSteps(Math.max(1, Number(e.target.value) || 1))}
+                        className={inputClass}
+                      />
+                    </Field>
+                  </div>
+                )}
+                <div className="grid grid-cols-2 gap-2">
+                  <Field
+                    label="Wells per dose"
+                    hint="0 splits the plate evenly across every dose point."
+                  >
+                    <input
+                      type="number"
+                      min={0}
+                      value={curveWellsPerDose}
+                      onChange={(e) => setCurveWellsPerDose(Math.max(0, Number(e.target.value) || 0))}
+                      className={inputClass}
+                    />
+                  </Field>
+                  <Field label="Cell type (optional)">
+                    <input
+                      value={curveCellType}
+                      onChange={(e) => setCurveCellType(e.target.value)}
+                      className={inputClass}
+                    />
+                  </Field>
+                </div>
+                <p className="text-[11px] text-gray-500 font-mono break-words">
+                  {curveConcentrations
+                    .map((c) => Number(c.toPrecision(4)))
+                    .join(', ')}{' '}
+                  {curveUnits}
+                </p>
+              </>
+            ) : (
+              <>
+                <Field
+                  label={'One per line. Add “* 8” to pin wells per plate, “[group]” to tie lines into one curve.'}
+                  hint={`${treatments.length} treatment(s) parsed${curveCount > 0 ? `, ${curveCount} curve(s)` : ''}.`}
+                >
+                  <textarea
+                    value={treatmentText}
+                    onChange={(e) => setTreatmentText(e.target.value)}
+                    rows={6}
+                    placeholder={'Compound A\nCompound B * 8\n[PEP-001] 10 uM\n[PEP-001] 1 uM'}
+                    className={`${inputClass} font-mono`}
+                  />
+                </Field>
+                {availableCompounds && availableCompounds.length > 0 && (
+                  <button
+                    onClick={() => setTreatmentText(availableCompounds.filter(Boolean).join('\n'))}
+                    className="text-xs px-2 py-1 border rounded bg-white hover:bg-gray-100"
+                  >
+                    Load {availableCompounds.length} compound(s) from plate
+                  </button>
+                )}
+              </>
             )}
           </Section>
 
@@ -578,14 +822,44 @@ export function RandomizationPanel({
               Incomplete blocks (not every treatment on every plate)
             </label>
             {blockModeIncomplete && (
-              <Field label="Treatments per plate">
+              <Field
+                label={
+                  curveCount > 0 && groupPlacement !== 'free' ? 'Curves per plate' : 'Treatments per plate'
+                }
+              >
                 <input
                   type="number"
                   min={1}
-                  value={treatmentsPerPlate}
-                  onChange={(e) => setTreatmentsPerPlate(Math.max(1, Number(e.target.value) || 1))}
+                  value={curveCount > 0 && groupPlacement !== 'free' ? groupsPerPlate : treatmentsPerPlate}
+                  onChange={(e) => {
+                    const v = Math.max(1, Number(e.target.value) || 1);
+                    if (curveCount > 0 && groupPlacement !== 'free') setGroupsPerPlate(v);
+                    else setTreatmentsPerPlate(v);
+                  }}
                   className={inputClass}
                 />
+              </Field>
+            )}
+            {curveCount > 0 && (
+              <Field
+                label="Dose curves across plates"
+                hint={
+                  groupPlacement === 'split-across-plates'
+                    ? 'Each plate carries one well per dose; the plate series is the replication.'
+                    : groupPlacement === 'keep-together'
+                      ? 'A plate carries whole curves — never a truncated one.'
+                      : 'Curves are ignored; each dose level is allocated on its own.'
+                }
+              >
+                <select
+                  value={groupPlacement}
+                  onChange={(e) => setGroupPlacement(e.target.value as GroupPlacement)}
+                  className={inputClass}
+                >
+                  <option value="keep-together">Repeat the whole curve on every plate</option>
+                  <option value="split-across-plates">Repeat on another plate (one per plate)</option>
+                  <option value="free">No curve constraint</option>
+                </select>
               </Field>
             )}
             <Field
@@ -957,6 +1231,59 @@ export function RandomizationPanel({
                 {Math.max(...plate.diagnostics.columnSpread.map((s) => s.max))}.
               </p>
             </div>
+
+            {plate.diagnostics.groups.length > 0 && (
+              <div className="border rounded-md p-3 bg-white md:col-span-2">
+                <h3 className="font-semibold text-sm mb-2">Dose curves</h3>
+                <table className="w-full text-[11px]">
+                  <thead>
+                    <tr className="text-gray-500 text-left">
+                      <th className="font-medium py-1">Curve</th>
+                      <th className="font-medium py-1 text-right">wells</th>
+                      <th className="font-medium py-1 text-right">doses</th>
+                      <th className="font-medium py-1 text-right">worst |r| (dose vs position)</th>
+                      <th className="font-medium py-1">covariate</th>
+                      <th className="font-medium py-1 text-right">p</th>
+                      <th className="font-medium py-1 text-right">row/col reach</th>
+                      <th className="font-medium py-1" />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {plate.diagnostics.groups.map((g) => {
+                      const worst = g.doseGradients.reduce<(typeof g.doseGradients)[number] | null>(
+                        (m, x) => (m === null || Math.abs(x.r) > Math.abs(m.r) ? x : m),
+                        null
+                      );
+                      return (
+                        <tr key={g.groupId} className="border-t">
+                          <td className="py-1 pr-2">{g.label}</td>
+                          <td className="py-1 text-right font-mono">{g.wellCount}</td>
+                          <td className="py-1 text-right font-mono">{g.levelCount}</td>
+                          <td className="py-1 text-right font-mono">
+                            {worst ? Math.abs(worst.r).toFixed(3) : '—'}
+                          </td>
+                          <td className="py-1 pl-2 text-gray-500">{worst?.covariate ?? '—'}</td>
+                          <td className="py-1 text-right font-mono">
+                            {worst ? worst.pValue.toFixed(3) : '—'}
+                          </td>
+                          <td className="py-1 text-right font-mono">
+                            {(g.rowCoverage * 100).toFixed(0)}% / {(g.columnCoverage * 100).toFixed(0)}%
+                          </td>
+                          <td className="py-1 pl-2">
+                            <VerdictBadge verdict={g.verdict} />
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+                <p className="text-[10px] text-gray-400 mt-1.5">
+                  |r| near 0 means the dose ordering carries no positional information, so a plate
+                  gradient adds noise to the fitted curve rather than shifting its EC50. A large
+                  p-value is the desired outcome here.
+                </p>
+              </div>
+            )}
 
             <div className="border rounded-md p-3 bg-white">
               <h3 className="font-semibold text-sm mb-2">Control spacing</h3>

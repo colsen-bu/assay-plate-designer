@@ -55,6 +55,10 @@ import {
   type EchoRunParameters,
 } from '@/lib/echo-export';
 import {
+  serializeIntermediateMapCsv,
+  serializeIntermediatePrepWorksheet,
+} from '@/lib/intermediate-dilution';
+import {
   TEMPLATE_FILENAME,
   createTemplateFromState,
   downloadTemplateFile,
@@ -148,7 +152,25 @@ export const EchoExportPanel: React.FC<EchoExportPanelProps> = ({
     initialExport?.sourceMode === 'layout' && hasLayout ? 'layout' : 'compounds'
   );
   const [params, setParams] = useState<EchoRunParameters>(() => {
-    const base = initialParams ?? createDefaultEchoParameters(plateType);
+    const defaults = createDefaultEchoParameters(plateType);
+    // Merge rather than trust: a template written against an older schema can
+    // arrive without a section this form dereferences while rendering.
+    const base: EchoRunParameters = initialParams
+      ? {
+          ...defaults,
+          ...initialParams,
+          dose: { ...defaults.dose, ...initialParams.dose },
+          backfill: { ...defaults.backfill, ...initialParams.backfill },
+          intermediateDilution: {
+            ...defaults.intermediateDilution,
+            ...initialParams.intermediateDilution,
+            diluent: {
+              ...defaults.intermediateDilution.diluent,
+              ...initialParams.intermediateDilution?.diluent,
+            },
+          },
+        }
+      : defaults;
     // A template applied before the designer's plate format was changed would
     // otherwise build a pick list for the wrong format while the read-only
     // field above shows the new one. The designer's format wins.
@@ -199,6 +221,29 @@ export const EchoExportPanel: React.FC<EchoExportPanelProps> = ({
     value: EchoRunParameters['backfill'][K]
   ) => setParams((p) => ({ ...p, backfill: { ...p.backfill, [key]: value } }));
 
+  /** Patch a subset of the intermediate-dilution config. */
+  const updateIntermediate = <K extends keyof EchoRunParameters['intermediateDilution']>(
+    key: K,
+    value: EchoRunParameters['intermediateDilution'][K]
+  ) =>
+    setParams((p) => ({
+      ...p,
+      intermediateDilution: { ...p.intermediateDilution, [key]: value },
+    }));
+
+  /** Patch a subset of the intermediate diluent source. */
+  const updateDiluent = <K extends keyof EchoRunParameters['intermediateDilution']['diluent']>(
+    key: K,
+    value: EchoRunParameters['intermediateDilution']['diluent'][K]
+  ) =>
+    setParams((p) => ({
+      ...p,
+      intermediateDilution: {
+        ...p.intermediateDilution,
+        diluent: { ...p.intermediateDilution.diluent, [key]: value },
+      },
+    }));
+
   /** Parameters with the free-text barcode/exclusion fields folded in. */
   const effectiveParams: EchoRunParameters = useMemo(
     () => ({
@@ -229,10 +274,30 @@ export const EchoExportPanel: React.FC<EchoExportPanelProps> = ({
   const warnings = result.issues.filter((i) => i.level === 'warning');
   const canExport = result.transfers.length > 0;
 
-  const download = (kind: 'picklist' | 'survey' | 'usage' | 'summary') => {
+  const download = (
+    kind: 'picklist' | 'survey' | 'usage' | 'summary' | 'prep' | 'intermediate-map' | 'prep-worksheet'
+  ) => {
     const stamp = new Date().toISOString().slice(0, 10);
     const base = `${filePrefix || 'echo_cherry_pick'}_${stamp}`;
-    if (kind === 'picklist') {
+    if (kind === 'prep') {
+      downloadTextFile(
+        `${base}_intermediate_prep.csv`,
+        serializePickListCsv(result.preparationTransfers, {
+          columns,
+          volumeHeaderIncludesUnit: volumeHeaderUnit,
+        })
+      );
+    } else if (kind === 'intermediate-map') {
+      downloadTextFile(`${base}_intermediate_map.csv`, serializeIntermediateMapCsv(result.dilutionPlan));
+    } else if (kind === 'prep-worksheet') {
+      downloadTextFile(
+        `${base}_intermediate_worksheet.csv`,
+        serializeIntermediatePrepWorksheet(
+          result.dilutionPlan,
+          effectiveParams.intermediateDilution.diluent.sampleId
+        )
+      );
+    } else if (kind === 'picklist') {
       downloadTextFile(
         `${base}.csv`,
         serializePickListCsv(result.transfers, { columns, volumeHeaderIncludesUnit: volumeHeaderUnit })
@@ -661,6 +726,199 @@ export const EchoExportPanel: React.FC<EchoExportPanelProps> = ({
       </div>
 
       {/* ------------------------------------------------------------------ */}
+      {/* Intermediate dilution                                               */}
+      {/* ------------------------------------------------------------------ */}
+      <div className="border rounded p-3">
+        <label className="font-semibold text-sm flex items-center gap-2 mb-2">
+          <input
+            type="checkbox"
+            checked={params.intermediateDilution.enabled}
+            onChange={(e) => updateIntermediate('enabled', e.target.checked)}
+          />
+          Intermediate dilution plates (reach doses below the minimum transfer)
+        </label>
+        <p className="text-[11px] text-gray-500 mb-2">
+          The Echo dilutes by varying transfer volume, so one stock only spans{' '}
+          {formatVolumeNl(effectiveParams.maxTransferVolumeNl)} ÷{' '}
+          {formatVolumeNl(effectiveParams.minTransferVolumeNl)} ={' '}
+          {Math.round(effectiveParams.maxTransferVolumeNl / Math.max(effectiveParams.minTransferVolumeNl, 0.0001))}
+          -fold of dose range. Anything below that window is routed through pre-diluted wells,
+          planned here and built by a separate pick list that runs first.
+        </p>
+        {params.intermediateDilution.enabled && (
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            <Field label="Preparation">
+              <select
+                value={params.intermediateDilution.prepMode}
+                onChange={(e) => updateIntermediate('prepMode', e.target.value as 'echo' | 'manual')}
+                className="border rounded px-1.5 py-1 w-full"
+              >
+                <option value="echo">Built by the Echo</option>
+                <option value="manual">Made off-instrument</option>
+              </select>
+            </Field>
+            <Field label="Intermediate plate type" hint="Its dead volume is subtracted from the volume per well.">
+              <select
+                value={params.intermediateDilution.plateType}
+                onChange={(e) => updateIntermediate('plateType', e.target.value)}
+                className="border rounded px-1.5 py-1 w-full"
+              >
+                {ECHO_SOURCE_PLATE_TYPES.map((t) => (
+                  <option key={t} value={t}>
+                    {t}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <Field label="Volume per well (incl. dead)">
+              <div className="flex gap-1">
+                <input
+                  type="number"
+                  min={0}
+                  step="any"
+                  value={params.intermediateDilution.prepVolume}
+                  onChange={(e) => updateIntermediate('prepVolume', Number(e.target.value))}
+                  className="border rounded px-1.5 py-1 w-full min-w-0"
+                />
+                <select
+                  value={params.intermediateDilution.prepVolumeUnits}
+                  onChange={(e) => updateIntermediate('prepVolumeUnits', e.target.value as VolumeUnit)}
+                  className="border rounded px-1 py-1"
+                >
+                  {VOLUME_UNITS.map((u) => (
+                    <option key={u} value={u}>
+                      {u}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </Field>
+            <Field label="Barcode prefix">
+              <input
+                value={params.intermediateDilution.barcodePrefix}
+                onChange={(e) => updateIntermediate('barcodePrefix', e.target.value)}
+                className="border rounded px-1.5 py-1 w-full"
+              />
+            </Field>
+            <Field label="Max tiers / compound">
+              <input
+                type="number"
+                min={1}
+                max={12}
+                value={params.intermediateDilution.maxTiersPerCompound}
+                onChange={(e) =>
+                  updateIntermediate('maxTiersPerCompound', Math.max(1, Number(e.target.value) || 1))
+                }
+                className="border rounded px-1.5 py-1 w-full"
+              />
+            </Field>
+            <Field label="Min droplets / transfer">
+              <input
+                type="number"
+                min={1}
+                max={100}
+                value={params.intermediateDilution.minDropletsPerTransfer}
+                onChange={(e) =>
+                  updateIntermediate('minDropletsPerTransfer', Math.max(1, Number(e.target.value) || 1))
+                }
+                className="border rounded px-1.5 py-1 w-full"
+              />
+            </Field>
+            <Field label="Diluent plate barcode">
+              <input
+                value={params.intermediateDilution.diluent.sourcePlateBarcode}
+                onChange={(e) => updateDiluent('sourcePlateBarcode', e.target.value)}
+                className="border rounded px-1.5 py-1 w-full"
+              />
+            </Field>
+            <Field label="Diluent wells (comma separated)">
+              <input
+                value={params.intermediateDilution.diluent.sourceWells.join(', ')}
+                onChange={(e) =>
+                  updateDiluent(
+                    'sourceWells',
+                    e.target.value
+                      .split(/[,\s]+/)
+                      .map((w) => w.trim())
+                      .filter(Boolean)
+                  )
+                }
+                className="border rounded px-1.5 py-1 w-full"
+              />
+            </Field>
+            <div className="col-span-2 sm:col-span-4 flex flex-wrap gap-4">
+              <label className="flex items-center gap-1.5 text-xs">
+                <input
+                  type="checkbox"
+                  checked={params.intermediateDilution.respectVehicleCeiling}
+                  onChange={(e) => updateIntermediate('respectVehicleCeiling', e.target.checked)}
+                />
+                Keep planned transfers under the {params.maxVehicleFractionPercent}% vehicle ceiling
+              </label>
+              <label className="flex items-center gap-1.5 text-xs">
+                <input
+                  type="checkbox"
+                  checked={params.intermediateDilution.roundFolds}
+                  onChange={(e) => updateIntermediate('roundFolds', e.target.checked)}
+                />
+                Prefer legible fold dilutions (10×, 25×, 100×) when accuracy allows
+              </label>
+            </div>
+          </div>
+        )}
+        {result.dilutionPlan.active && (
+          <div className="mt-2 border-t pt-2">
+            <table className="w-full text-[11px]">
+              <thead>
+                <tr className="text-gray-500 text-left">
+                  <th className="font-medium py-1">Compound</th>
+                  <th className="font-medium py-1 text-right">fold</th>
+                  <th className="font-medium py-1">well(s)</th>
+                  <th className="font-medium py-1 text-right">achieved</th>
+                  <th className="font-medium py-1 text-right">from parent</th>
+                  <th className="font-medium py-1 text-right">+ diluent</th>
+                  <th className="font-medium py-1">serves</th>
+                </tr>
+              </thead>
+              <tbody>
+                {result.dilutionPlan.tiers.map((t) => (
+                  <tr key={t.id} className="border-t">
+                    <td className="py-1 pr-2">{t.compoundId}</td>
+                    <td className="py-1 text-right font-mono">{t.foldFromStock}×</td>
+                    <td className="py-1 pr-2 font-mono">
+                      {t.plateBarcode} {t.wells.join('/')}
+                    </td>
+                    <td className="py-1 text-right font-mono">
+                      {t.achievedConcentration} {t.units}
+                    </td>
+                    <td className="py-1 text-right font-mono">
+                      {formatVolumeNl(t.parentVolumeNl)} nL from {t.parentWell}
+                    </td>
+                    <td className="py-1 text-right font-mono">{formatVolumeNl(t.diluentVolumeNl)} nL</td>
+                    <td className="py-1 pl-2 text-gray-500">
+                      {t.servesConcentrations.length > 0
+                        ? `${t.servesConcentrations.join(', ')} ${t.units}`
+                        : 'cascade step only'}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <p className="text-[10px] text-gray-400 mt-1.5">
+              {result.summary.preparationTransfers} preparation transfer(s) into{' '}
+              {result.summary.intermediateWells} well(s) across{' '}
+              {result.dilutionPlan.plateBarcodes.join(', ')}
+              {result.dilutionPlan.stages > 1
+                ? ` — built in ${result.dilutionPlan.stages} passes; mix and spin between them.`
+                : '.'}{' '}
+              Downstream concentrations are computed from the achieved values above, not the nominal
+              ones.
+            </p>
+          </div>
+        )}
+      </div>
+
+      {/* ------------------------------------------------------------------ */}
       {/* Backfill                                                            */}
       {/* ------------------------------------------------------------------ */}
       <div className="border rounded p-3">
@@ -979,6 +1237,38 @@ export const EchoExportPanel: React.FC<EchoExportPanelProps> = ({
               <Download className="w-4 h-4" aria-hidden="true" />
               Pick list CSV
             </button>
+            {result.dilutionPlan.active && result.preparationTransfers.length > 0 && (
+              <button
+                type="button"
+                onClick={() => download('prep')}
+                className="flex items-center gap-1 px-3 py-2 rounded bg-amber-500 text-white text-sm hover:bg-amber-600"
+                title="Run this pick list first: it builds the intermediate dilution plate the assay transfers draw from"
+              >
+                <Download className="w-4 h-4" aria-hidden="true" />
+                Intermediate prep CSV (run first)
+              </button>
+            )}
+            {result.dilutionPlan.active && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => download('intermediate-map')}
+                  className="flex items-center gap-1 px-3 py-2 rounded bg-gray-200 text-sm hover:bg-gray-300"
+                >
+                  <Download className="w-4 h-4" aria-hidden="true" />
+                  Intermediate map CSV
+                </button>
+                <button
+                  type="button"
+                  onClick={() => download('prep-worksheet')}
+                  className="flex items-center gap-1 px-3 py-2 rounded bg-gray-200 text-sm hover:bg-gray-300"
+                  title="Per-well compound and diluent volumes in µL, for a liquid handler or hand pipetting"
+                >
+                  <FileText className="w-4 h-4" aria-hidden="true" />
+                  Prep worksheet CSV
+                </button>
+              </>
+            )}
             <button
               type="button"
               disabled={!canExport}

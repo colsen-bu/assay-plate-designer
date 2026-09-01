@@ -48,6 +48,7 @@ import type {
   CostWeights,
   DispenseOrder,
   EdgeMode,
+  GroupPlacement,
   ReplicateStrategy,
   SeedDesign,
 } from './plate-randomization-types';
@@ -129,6 +130,35 @@ export interface TemplateEcho {
   maxVehicleFractionPercent: number;
 }
 
+/**
+ * Automatic intermediate dilution plates; mirrors `IntermediateDilutionConfig`
+ * in `./intermediate-dilution`.
+ */
+export interface TemplateIntermediate {
+  enabled: boolean;
+  prepMode: 'echo' | 'manual';
+  plateType: string;
+  plateFormat: 96 | 384;
+  destinationPlateTypeName: string;
+  barcodePrefix: string;
+  barcodes: string[];
+  prepVolume: number;
+  prepVolumeUnits: VolumeUnit;
+  startWell: string;
+  fillDirection: 'row' | 'column';
+  excludedWells: string[];
+  maxTiersPerCompound: number;
+  minDropletsPerTransfer: number;
+  respectVehicleCeiling: boolean;
+  roundFolds: boolean;
+  diluentSourcePlateBarcode: string;
+  diluentSourcePlateType: string;
+  diluentSourceWells: string[];
+  diluentSampleId: string;
+  diluentWellVolume: number;
+  diluentWellVolumeUnits: VolumeUnit;
+}
+
 /** Vehicle normalisation; mirrors `BackfillConfig` in `./echo-export`. */
 export interface TemplateBackfill {
   enabled: boolean;
@@ -151,7 +181,7 @@ export interface TemplateExport {
   volumeHeaderIncludesUnit: boolean;
 }
 
-/** A randomized condition. */
+/** A randomized condition: one level of the design, i.e. one dose of one curve. */
 export interface TemplateTreatment {
   id?: string;
   label: string;
@@ -160,6 +190,32 @@ export interface TemplateTreatment {
   cellType?: string;
   concentration?: string;
   concentrationUnits?: string;
+  /** Curve this level belongs to. Levels sharing a group are blocked together. */
+  group?: string;
+  /** Display label for the group. */
+  groupLabel?: string;
+  /** Dose step inside the group, 0 for the top dose. */
+  groupOrder?: number;
+}
+
+/**
+ * Generate the randomized treatments from the compound list and the dose
+ * series, instead of listing every compound × dose by hand.
+ *
+ * This is what makes a dose-response run expressible in a template: without it
+ * a 4-compound, 8-point curve needs 32 hand-written `treatments` entries, and
+ * anyone who writes 4 instead gets a design that randomizes compounds while
+ * leaving the doses inside each curve unconstrained.
+ */
+export interface TemplateDoseCurves {
+  /** true builds the treatment list from `compounds` × `dose`. */
+  enabled: boolean;
+  /** Compound IDs to build curves for. Empty means every imported compound. */
+  compounds: string[];
+  /** Wells each dose point occupies per plate. 0 lets the allocator decide. */
+  wellsPerDose: number;
+  /** Optional cell type stamped on every curve well. */
+  cellType: string;
 }
 
 /** A control set with fixed wells. */
@@ -189,6 +245,9 @@ export interface TemplateRandomization {
   varyControlPositions: boolean;
   excludedWells: string[];
   fillEmptyWells: boolean;
+  groupPlacement: GroupPlacement;
+  groupsPerPlate: number;
+  doseCurves: TemplateDoseCurves;
   treatments: TemplateTreatment[];
   controls: TemplateControl[];
   weights: CostWeights;
@@ -204,6 +263,7 @@ export interface DesignTemplate {
   compounds: TemplateCompound[];
   dose: TemplateDose;
   echo: TemplateEcho;
+  intermediate: TemplateIntermediate;
   backfill: TemplateBackfill;
   export: TemplateExport;
   randomization: TemplateRandomization;
@@ -247,6 +307,8 @@ const GROUP_BY = ['compound', 'dose'] as const;
 const SAMPLE_ID_SOURCES = ['compoundId', 'compoundName'] as const;
 const DOSE_MODES = ['fixed', 'titration'] as const;
 const SOURCE_MODES = ['compounds', 'layout'] as const;
+const PREP_MODES = ['echo', 'manual'] as const;
+const GROUP_PLACEMENTS: readonly GroupPlacement[] = ['free', 'keep-together', 'split-across-plates'];
 const BLOCK_MODES = ['complete', 'incomplete'] as const;
 const REPLICATE_STRATEGIES: readonly ReplicateStrategy[] = ['reoptimized', 'rotated', 'independent'];
 const SEED_DESIGNS: readonly SeedDesign[] = ['cyclic-latin', 'youden', 'random'];
@@ -280,6 +342,8 @@ const COST_WEIGHT_KEYS: readonly (keyof CostWeights)[] = [
   'blockBalance',
   'dispenseOrder',
   'crossPlateDecorrelation',
+  'groupBalance',
+  'doseGradient',
 ];
 
 /**
@@ -335,6 +399,30 @@ export const TEMPLATE_SECTION_KEYS: Readonly<Record<string, readonly string[]>> 
     'concentrationTolerancePercent',
     'maxVehicleFractionPercent',
   ],
+  intermediate: [
+    'enabled',
+    'prepMode',
+    'plateType',
+    'plateFormat',
+    'destinationPlateTypeName',
+    'barcodePrefix',
+    'barcodes',
+    'prepVolume',
+    'prepVolumeUnits',
+    'startWell',
+    'fillDirection',
+    'excludedWells',
+    'maxTiersPerCompound',
+    'minDropletsPerTransfer',
+    'respectVehicleCeiling',
+    'roundFolds',
+    'diluentSourcePlateBarcode',
+    'diluentSourcePlateType',
+    'diluentSourceWells',
+    'diluentSampleId',
+    'diluentWellVolume',
+    'diluentWellVolumeUnits',
+  ],
   backfill: [
     'enabled',
     'targetVolume',
@@ -363,11 +451,15 @@ export const TEMPLATE_SECTION_KEYS: Readonly<Record<string, readonly string[]>> 
     'varyControlPositions',
     'excludedWells',
     'fillEmptyWells',
+    'groupPlacement',
+    'groupsPerPlate',
+    'doseCurves',
     'treatments',
     'controls',
     'weights',
     'annealing',
   ],
+  'randomization.doseCurves': ['enabled', 'compounds', 'wellsPerDose', 'cellType'],
   'randomization.treatments[]': [
     'id',
     'label',
@@ -376,6 +468,9 @@ export const TEMPLATE_SECTION_KEYS: Readonly<Record<string, readonly string[]>> 
     'cellType',
     'concentration',
     'concentrationUnits',
+    'group',
+    'groupLabel',
+    'groupOrder',
   ],
   'randomization.controls[]': ['id', 'label', 'kind', 'wellsPerPlate', 'compound', 'wells'],
   'randomization.weights': COST_WEIGHT_KEYS,
@@ -438,6 +533,30 @@ export function createDefaultTemplate(plateType: 96 | 384 = 384): DesignTemplate
       concentrationTolerancePercent: p.concentrationTolerancePercent,
       maxVehicleFractionPercent: p.maxVehicleFractionPercent,
     },
+    intermediate: {
+      enabled: p.intermediateDilution.enabled,
+      prepMode: p.intermediateDilution.prepMode,
+      plateType: p.intermediateDilution.plateType,
+      plateFormat: p.intermediateDilution.plateFormat,
+      destinationPlateTypeName: p.intermediateDilution.destinationPlateTypeName,
+      barcodePrefix: p.intermediateDilution.barcodePrefix,
+      barcodes: [...p.intermediateDilution.barcodes],
+      prepVolume: p.intermediateDilution.prepVolume,
+      prepVolumeUnits: p.intermediateDilution.prepVolumeUnits,
+      startWell: p.intermediateDilution.startWell,
+      fillDirection: p.intermediateDilution.fillDirection,
+      excludedWells: [...p.intermediateDilution.excludedWells],
+      maxTiersPerCompound: p.intermediateDilution.maxTiersPerCompound,
+      minDropletsPerTransfer: p.intermediateDilution.minDropletsPerTransfer,
+      respectVehicleCeiling: p.intermediateDilution.respectVehicleCeiling,
+      roundFolds: p.intermediateDilution.roundFolds,
+      diluentSourcePlateBarcode: p.intermediateDilution.diluent.sourcePlateBarcode,
+      diluentSourcePlateType: p.intermediateDilution.diluent.sourcePlateType,
+      diluentSourceWells: [...p.intermediateDilution.diluent.sourceWells],
+      diluentSampleId: p.intermediateDilution.diluent.sampleId,
+      diluentWellVolume: p.intermediateDilution.diluent.wellVolume,
+      diluentWellVolumeUnits: p.intermediateDilution.diluent.wellVolumeUnits,
+    },
     backfill: {
       enabled: p.backfill.enabled,
       targetVolume: p.backfill.targetVolume,
@@ -472,6 +591,9 @@ export function createDefaultTemplate(plateType: 96 | 384 = 384): DesignTemplate
       varyControlPositions: false,
       excludedWells: [],
       fillEmptyWells: false,
+      groupPlacement: 'keep-together',
+      groupsPerPlate: 4,
+      doseCurves: { enabled: false, compounds: [], wellsPerDose: 0, cellType: '' },
       treatments: [],
       controls: [],
       weights: { ...DEFAULT_COST_WEIGHTS },
@@ -1023,6 +1145,128 @@ export function parseDesignTemplate(input: string | unknown): TemplateParseResul
     );
   }
 
+  // --- intermediate dilution -----------------------------------------------
+  const intBag = section(r, doc, 'intermediate', 'intermediate');
+  checkKeys(r, intBag, keysOf('intermediate'), 'intermediate');
+  const intermediate: TemplateIntermediate = {
+    enabled: bool(r, intBag, 'enabled', 'intermediate', base.intermediate.enabled),
+    prepMode: pick(r, intBag, 'prepMode', 'intermediate', PREP_MODES, base.intermediate.prepMode),
+    plateType: str(r, intBag, 'plateType', 'intermediate', base.intermediate.plateType),
+    plateFormat: num(r, intBag, 'plateFormat', 'intermediate', base.intermediate.plateFormat, {
+      integer: true,
+    }) as 96 | 384,
+    destinationPlateTypeName: str(
+      r,
+      intBag,
+      'destinationPlateTypeName',
+      'intermediate',
+      base.intermediate.destinationPlateTypeName
+    ),
+    barcodePrefix: str(r, intBag, 'barcodePrefix', 'intermediate', base.intermediate.barcodePrefix),
+    barcodes: strList(r, intBag, 'barcodes', 'intermediate', base.intermediate.barcodes),
+    prepVolume: num(r, intBag, 'prepVolume', 'intermediate', base.intermediate.prepVolume, { min: 0 }),
+    prepVolumeUnits: volUnit(r, intBag, 'prepVolumeUnits', 'intermediate', base.intermediate.prepVolumeUnits),
+    startWell: base.intermediate.startWell,
+    fillDirection: pick(
+      r,
+      intBag,
+      'fillDirection',
+      'intermediate',
+      FILL_DIRECTIONS,
+      base.intermediate.fillDirection
+    ),
+    excludedWells: [],
+    maxTiersPerCompound: num(
+      r,
+      intBag,
+      'maxTiersPerCompound',
+      'intermediate',
+      base.intermediate.maxTiersPerCompound,
+      { min: 1, max: 12, integer: true }
+    ),
+    minDropletsPerTransfer: num(
+      r,
+      intBag,
+      'minDropletsPerTransfer',
+      'intermediate',
+      base.intermediate.minDropletsPerTransfer,
+      { min: 1, max: 100, integer: true }
+    ),
+    respectVehicleCeiling: bool(
+      r,
+      intBag,
+      'respectVehicleCeiling',
+      'intermediate',
+      base.intermediate.respectVehicleCeiling
+    ),
+    roundFolds: bool(r, intBag, 'roundFolds', 'intermediate', base.intermediate.roundFolds),
+    diluentSourcePlateBarcode: str(
+      r,
+      intBag,
+      'diluentSourcePlateBarcode',
+      'intermediate',
+      base.intermediate.diluentSourcePlateBarcode
+    ),
+    diluentSourcePlateType: str(
+      r,
+      intBag,
+      'diluentSourcePlateType',
+      'intermediate',
+      base.intermediate.diluentSourcePlateType
+    ),
+    diluentSourceWells: [],
+    diluentSampleId: str(r, intBag, 'diluentSampleId', 'intermediate', base.intermediate.diluentSampleId),
+    diluentWellVolume: num(
+      r,
+      intBag,
+      'diluentWellVolume',
+      'intermediate',
+      base.intermediate.diluentWellVolume,
+      { min: 0 }
+    ),
+    diluentWellVolumeUnits: volUnit(
+      r,
+      intBag,
+      'diluentWellVolumeUnits',
+      'intermediate',
+      base.intermediate.diluentWellVolumeUnits
+    ),
+  };
+  if (intermediate.plateFormat !== 96 && intermediate.plateFormat !== 384) {
+    r.error(
+      'intermediate.plateFormat',
+      `Intermediate plate format must be 96 or 384, got ${intermediate.plateFormat}. Using ${base.intermediate.plateFormat}.`
+    );
+    intermediate.plateFormat = base.intermediate.plateFormat;
+  }
+  intermediate.startWell =
+    wellId(r, str(r, intBag, 'startWell', 'intermediate', base.intermediate.startWell), 'intermediate.startWell') ??
+    base.intermediate.startWell;
+  intermediate.excludedWells = strList(r, intBag, 'excludedWells', 'intermediate', [])
+    .map((w, i) => wellId(r, w, `intermediate.excludedWells[${i}]`))
+    .filter((w): w is string => w !== null);
+  intermediate.diluentSourceWells = strList(
+    r,
+    intBag,
+    'diluentSourceWells',
+    'intermediate',
+    base.intermediate.diluentSourceWells
+  )
+    .map((w, i) => wellId(r, w, `intermediate.diluentSourceWells[${i}]`))
+    .filter((w): w is string => w !== null);
+  if (intermediate.enabled && intermediate.diluentSourceWells.length === 0) {
+    r.error(
+      'intermediate.diluentSourceWells',
+      'Intermediate dilution is enabled but no diluent source wells were given — nothing can be diluted with.'
+    );
+  }
+  if (intermediate.enabled && !(intermediate.prepVolume > 0)) {
+    r.error(
+      'intermediate.prepVolume',
+      'Intermediate dilution is enabled but the preparation volume is zero.'
+    );
+  }
+
   // --- backfill ------------------------------------------------------------
   const backBag = section(r, doc, 'backfill', 'backfill');
   checkKeys(r, backBag, keysOf('backfill'), 'backfill');
@@ -1137,6 +1381,13 @@ export function parseDesignTemplate(input: string | unknown): TemplateParseResul
     if (concentration) t.concentration = concentration;
     const concentrationUnits = str(r, row, 'concentrationUnits', p, '');
     if (concentrationUnits) t.concentrationUnits = concentrationUnits;
+    const group = str(r, row, 'group', p, '');
+    if (group) t.group = group;
+    const groupLabel = str(r, row, 'groupLabel', p, '');
+    if (groupLabel) t.groupLabel = groupLabel;
+    if (row.groupOrder !== undefined && row.groupOrder !== null && row.groupOrder !== '') {
+      t.groupOrder = num(r, row, 'groupOrder', p, 0, { min: 0, max: 1535, integer: true });
+    }
     treatments.push(t);
   });
 
@@ -1176,8 +1427,44 @@ export function parseDesignTemplate(input: string | unknown): TemplateParseResul
     controls.push(c);
   });
 
+  const curvesBag = section(r, randBag, 'doseCurves', 'randomization.doseCurves');
+  checkKeys(r, curvesBag, keysOf('randomization.doseCurves'), 'randomization.doseCurves');
+  const doseCurves: TemplateDoseCurves = {
+    enabled: bool(r, curvesBag, 'enabled', 'randomization.doseCurves', base.randomization.doseCurves.enabled),
+    compounds: strList(r, curvesBag, 'compounds', 'randomization.doseCurves', []),
+    wellsPerDose: num(
+      r,
+      curvesBag,
+      'wellsPerDose',
+      'randomization.doseCurves',
+      base.randomization.doseCurves.wellsPerDose,
+      { min: 0, max: 1536, integer: true }
+    ),
+    cellType: str(r, curvesBag, 'cellType', 'randomization.doseCurves', base.randomization.doseCurves.cellType),
+  };
+  if (doseCurves.enabled && treatments.length > 0) {
+    r.warn(
+      'randomization.doseCurves.enabled',
+      `doseCurves is enabled, so the ${treatments.length} hand-written treatment(s) will be replaced by the compound x dose expansion.`
+    );
+  }
+
   const randomization: TemplateRandomization = {
     enabled: bool(r, randBag, 'enabled', 'randomization', base.randomization.enabled),
+    groupPlacement: pick(
+      r,
+      randBag,
+      'groupPlacement',
+      'randomization',
+      GROUP_PLACEMENTS,
+      base.randomization.groupPlacement
+    ),
+    groupsPerPlate: num(r, randBag, 'groupsPerPlate', 'randomization', base.randomization.groupsPerPlate, {
+      min: 1,
+      max: 1536,
+      integer: true,
+    }),
+    doseCurves,
     seed: str(r, randBag, 'seed', 'randomization', ''),
     plates: num(r, randBag, 'plates', 'randomization', base.randomization.plates, { min: 1, max: 96, integer: true }),
     replicateStrategy: pick(
@@ -1275,8 +1562,17 @@ export function parseDesignTemplate(input: string | unknown): TemplateParseResul
       );
     }
   }
+  // Curves generated from `compounds x dose` claim `wellsPerDose` wells each.
+  const generatedWells = randomization.doseCurves.enabled
+    ? (randomization.doseCurves.compounds.length || compounds.length) *
+      (dose.mode === 'titration' ? dose.steps : dose.fixedConcentrations.length) *
+      Math.max(randomization.doseCurves.wellsPerDose, 1)
+    : 0;
   const randWells =
-    randomization.treatments.reduce((s, t) => s + (t.wellsPerPlate ?? 0), 0) +
+    generatedWells +
+    (randomization.doseCurves.enabled
+      ? 0
+      : randomization.treatments.reduce((s, t) => s + (t.wellsPerPlate ?? 0), 0)) +
     randomization.controls.reduce((s, c) => s + c.wellsPerPlate, 0);
   if (randomization.enabled && randWells > usable) {
     r.error(
@@ -1293,6 +1589,7 @@ export function parseDesignTemplate(input: string | unknown): TemplateParseResul
     compounds,
     dose,
     echo,
+    intermediate,
     backfill,
     export: templateExport,
     randomization,
@@ -1367,6 +1664,32 @@ export function templateToEchoParameters(t: DesignTemplate): EchoRunParameters {
     sampleIdSource: t.echo.sampleIdSource,
     concentrationTolerancePercent: t.echo.concentrationTolerancePercent,
     maxVehicleFractionPercent: t.echo.maxVehicleFractionPercent,
+    intermediateDilution: {
+      enabled: t.intermediate.enabled,
+      prepMode: t.intermediate.prepMode,
+      plateType: t.intermediate.plateType,
+      plateFormat: t.intermediate.plateFormat,
+      destinationPlateTypeName: t.intermediate.destinationPlateTypeName,
+      barcodePrefix: t.intermediate.barcodePrefix,
+      barcodes: [...t.intermediate.barcodes],
+      prepVolume: t.intermediate.prepVolume,
+      prepVolumeUnits: t.intermediate.prepVolumeUnits,
+      startWell: t.intermediate.startWell,
+      fillDirection: t.intermediate.fillDirection,
+      excludedWells: [...t.intermediate.excludedWells],
+      diluent: {
+        sourcePlateBarcode: t.intermediate.diluentSourcePlateBarcode,
+        sourcePlateType: t.intermediate.diluentSourcePlateType,
+        sourceWells: [...t.intermediate.diluentSourceWells],
+        sampleId: t.intermediate.diluentSampleId,
+        wellVolume: t.intermediate.diluentWellVolume,
+        wellVolumeUnits: t.intermediate.diluentWellVolumeUnits,
+      },
+      maxTiersPerCompound: t.intermediate.maxTiersPerCompound,
+      minDropletsPerTransfer: t.intermediate.minDropletsPerTransfer,
+      respectVehicleCeiling: t.intermediate.respectVehicleCeiling,
+      roundFolds: t.intermediate.roundFolds,
+    },
   };
 }
 
@@ -1461,6 +1784,30 @@ export function createTemplateFromState(input: TemplateCaptureInput): DesignTemp
     concentrationTolerancePercent: p.concentrationTolerancePercent,
     maxVehicleFractionPercent: p.maxVehicleFractionPercent,
   };
+  t.intermediate = {
+    enabled: p.intermediateDilution.enabled,
+    prepMode: p.intermediateDilution.prepMode,
+    plateType: p.intermediateDilution.plateType,
+    plateFormat: p.intermediateDilution.plateFormat,
+    destinationPlateTypeName: p.intermediateDilution.destinationPlateTypeName,
+    barcodePrefix: p.intermediateDilution.barcodePrefix,
+    barcodes: [...p.intermediateDilution.barcodes],
+    prepVolume: p.intermediateDilution.prepVolume,
+    prepVolumeUnits: p.intermediateDilution.prepVolumeUnits,
+    startWell: p.intermediateDilution.startWell,
+    fillDirection: p.intermediateDilution.fillDirection,
+    excludedWells: [...p.intermediateDilution.excludedWells],
+    maxTiersPerCompound: p.intermediateDilution.maxTiersPerCompound,
+    minDropletsPerTransfer: p.intermediateDilution.minDropletsPerTransfer,
+    respectVehicleCeiling: p.intermediateDilution.respectVehicleCeiling,
+    roundFolds: p.intermediateDilution.roundFolds,
+    diluentSourcePlateBarcode: p.intermediateDilution.diluent.sourcePlateBarcode,
+    diluentSourcePlateType: p.intermediateDilution.diluent.sourcePlateType,
+    diluentSourceWells: [...p.intermediateDilution.diluent.sourceWells],
+    diluentSampleId: p.intermediateDilution.diluent.sampleId,
+    diluentWellVolume: p.intermediateDilution.diluent.wellVolume,
+    diluentWellVolumeUnits: p.intermediateDilution.diluent.wellVolumeUnits,
+  };
   t.backfill = {
     enabled: p.backfill.enabled,
     targetVolume: p.backfill.targetVolume,
@@ -1530,6 +1877,7 @@ export function serializeDesignTemplate(t: DesignTemplate, options: SerializeTem
   doc.compounds = t.compounds;
   doc.dose = t.dose;
   doc.echo = t.echo;
+  doc.intermediate = t.intermediate;
   doc.backfill = t.backfill;
   doc.export = t.export;
   doc.randomization = t.randomization;

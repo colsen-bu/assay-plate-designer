@@ -13,7 +13,7 @@ import CompoundImportPanel from './CompoundImportPanel';
 import EchoExportPanel from './EchoExportPanel';
 import DesignTemplatePanel from './DesignTemplatePanel';
 import type { CompoundEntry } from '../lib/compound-import';
-import type { EchoRunParameters } from '../lib/echo-export';
+import { expandDoseSeries, type EchoRunParameters } from '../lib/echo-export';
 import {
   templateToCompoundEntries,
   templateToEchoParameters,
@@ -279,6 +279,13 @@ const AssayPlateDesigner = () => {
   const [templateParams, setTemplateParams] = useState<EchoRunParameters | null>(null);
   const [templateExport, setTemplateExport] = useState<TemplateExport | null>(null);
   const [templateRandomization, setTemplateRandomization] = useState<TemplateRandomization | null>(null);
+  /**
+   * The applied template's expanded dose series, so the Design panel's curve
+   * builder offers exactly the concentrations the Echo export will produce.
+   */
+  const [templateDoseSeries, setTemplateDoseSeries] = useState<
+    { units: string; concentrations: number[] } | null
+  >(null);
   const changelogRef = useRef<HTMLDivElement | null>(null);
   const appVersion = packageJson.version as string;
 
@@ -1126,6 +1133,12 @@ const AssayPlateDesigner = () => {
     setTemplateParams(templateToEchoParameters(template));
     setTemplateExport(template.export);
     setTemplateRandomization(template.randomization);
+    setTemplateDoseSeries({
+      units: template.dose.units,
+      concentrations: expandDoseSeries(templateToEchoParameters(template).dose).map(
+        (d) => d.concentration
+      )
+    });
     setTemplateName(template.meta.name || 'untitled template');
 
     // An empty compound list means "keep what is loaded", so a template can
@@ -1845,6 +1858,7 @@ const AssayPlateDesigner = () => {
               plateType={plateType}
               availableCompounds={Array.from(uniqueCompounds)}
               initialConfig={templateRandomization ?? undefined}
+              initialDoseSeries={templateDoseSeries ?? undefined}
               onApply={applyGeneratedDesign}
               onClose={() => setShowDesignModal(false)}
             />

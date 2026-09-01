@@ -53,7 +53,10 @@ import type {
   CostBreakdown,
   CostWeights,
   CrossPlateDiagnostics,
+  DoseGradientStat,
   EdgeBalanceRow,
+  GroupDiagnostics,
+  GroupPlateCoverage,
   HeatmapCell,
   ImbalanceStat,
   LegendEntry,
@@ -66,6 +69,7 @@ import type {
   ResolvedRandomizationConfig,
   SelfCheckItem,
   SelfCheckResult,
+  TreatmentGroup,
   TreatmentSpec,
   Verdict,
   WellPayload
@@ -386,6 +390,8 @@ function worstVerdict(list: Verdict[]): Verdict {
  * | `blockBalance`            | χ²/N imbalance across the coarse block grid | 0.5 |
  * | `dispenseOrder`           | η² of treatment vs dispense rank | 0.5 |
  * | `crossPlateDecorrelation` | above-chance agreement with earlier plates | 1.0 |
+ * | `groupBalance`            | χ²/N imbalance of dose-curve counts across rows, columns, blocks and the edge ring | 0.75 |
+ * | `doseGradient`            | mean r² of dose step vs position, within each curve | 1.5 |
  *
  * All terms are normalized to roughly the same O(1) scale so the weights are
  * directly comparable. Set any weight to 0 to disable that term.
@@ -397,7 +403,9 @@ export const DEFAULT_COST_WEIGHTS: Readonly<CostWeights> = Object.freeze({
   columnBalance: 1.0,
   blockBalance: 0.5,
   dispenseOrder: 0.5,
-  crossPlateDecorrelation: 1.0
+  crossPlateDecorrelation: 1.0,
+  groupBalance: 0.75,
+  doseGradient: 1.5
 });
 
 /** Default annealing schedule: auto-calibrated temperature, 3 restarts. */
@@ -415,7 +423,9 @@ const COST_TERM_KEYS: (keyof CostWeights)[] = [
   'columnBalance',
   'blockBalance',
   'dispenseOrder',
-  'crossPlateDecorrelation'
+  'crossPlateDecorrelation',
+  'groupBalance',
+  'doseGradient'
 ];
 
 /** Human labels for the cost terms, for UI rendering. */
@@ -426,8 +436,49 @@ export const COST_TERM_LABELS: Readonly<Record<keyof CostWeights, string>> = Obj
   columnBalance: 'Column balance (χ²/N)',
   blockBalance: 'Block / clustering balance (χ²/N)',
   dispenseOrder: 'Treatment vs dispense order (η²)',
-  crossPlateDecorrelation: 'Cross-plate decorrelation'
+  crossPlateDecorrelation: 'Cross-plate decorrelation',
+  groupBalance: 'Dose-curve spread across rows/columns/blocks (χ²/N)',
+  doseGradient: 'Dose step vs position within a curve (mean r²)'
 });
+
+/**
+ * Derives the treatment groups from `treatments[].groupId`.
+ *
+ * A treatment with no `groupId` forms its own single-member group, so the
+ * grouped machinery degrades exactly to the ungrouped behaviour when nobody
+ * supplies curves. Members are ordered by `groupOrder` (dose step) and then by
+ * their position in the treatment list, so the dose ordering used by the
+ * gradient term is the one the caller declared.
+ *
+ * @param treatments Resolved treatments, ids already filled in.
+ * @returns One {@link TreatmentGroup} per distinct group id.
+ */
+export function deriveTreatmentGroups(treatments: TreatmentSpec[]): TreatmentGroup[] {
+  const order = new Map<string, number>();
+  const members = new Map<string, { id: string; rank: number; index: number }[]>();
+  const labels = new Map<string, string>();
+
+  treatments.forEach((t, i) => {
+    const gid = t.groupId && t.groupId.trim() ? t.groupId.trim() : t.id;
+    if (!order.has(gid)) {
+      order.set(gid, order.size);
+      members.set(gid, []);
+      labels.set(gid, t.groupLabel?.trim() || (t.groupId ? gid : t.label));
+    }
+    if (t.groupLabel?.trim()) labels.set(gid, t.groupLabel.trim());
+    members.get(gid)!.push({ id: t.id, rank: t.groupOrder ?? i, index: i });
+  });
+
+  return Array.from(order.keys()).map((id) => {
+    const list = members.get(id)!.slice().sort((a, b) => a.rank - b.rank || a.index - b.index);
+    return {
+      id,
+      label: labels.get(id) ?? id,
+      treatmentIds: list.map((m) => m.id),
+      isCurve: list.length > 1
+    };
+  });
+}
 
 function defaultBlockGrid(dims: PlateDimensions): PlateDimensions {
   return {
@@ -470,6 +521,7 @@ export function resolveRandomizationConfig(
       : range(plates).map((i) => input.plateLabels?.[i] ?? `Plate ${i + 1}`);
 
   const maxRing = Math.max(1, Math.floor(Math.min(dimensions.rows, dimensions.cols) / 2));
+  const groups = deriveTreatmentGroups(treatments);
 
   return {
     plateType: input.plateType,
@@ -490,6 +542,13 @@ export function resolveRandomizationConfig(
     treatmentsPerPlate: Math.max(
       1,
       Math.round(input.treatmentsPerPlate ?? (treatments.length || 1))
+    ),
+    groups,
+    groupPlacement: input.groupPlacement ?? (groups.some((g) => g.isCurve) ? 'keep-together' : 'free'),
+    groupsPerPlate: clampNumber(
+      Math.round(input.groupsPerPlate ?? (groups.length || 1)),
+      1,
+      Math.max(1, groups.length)
     ),
     replicateStrategy: input.replicateStrategy ?? 'reoptimized',
     blockGrid: input.blockGrid ?? defaultBlockGrid(dimensions),
@@ -513,6 +572,11 @@ function effectiveWeights(
   if (config.edgeMode === 'none' || config.edgeMode === 'stratified') w.edgeCorrelation = 0;
   if (config.edgeMode === 'none' || config.edgeMode === 'continuous') w.edgeStratumBalance = 0;
   if (config.dispenseOrder === 'none') w.dispenseOrder = 0;
+  // Both group terms are meaningless when nothing is actually grouped.
+  if (!config.groups.some((g) => g.isCurve)) {
+    w.groupBalance = 0;
+    w.doseGradient = 0;
+  }
   if (previousPlateCount === 0 || config.replicateStrategy === 'independent') {
     w.crossPlateDecorrelation = 0;
   }
@@ -655,12 +719,61 @@ function treatmentsForPlate(
   config: ResolvedRandomizationConfig
 ): TreatmentSpec[] {
   if (config.blockMode === 'complete') return all;
+
+  // With curves kept together, the incomplete block is over *groups*: a plate
+  // carries whole dose-response curves, never a truncated one. Splitting a
+  // curve across plates would confound dose with plate, which is the one
+  // comparison a dose-response run cannot afford to lose.
+  if (config.groupPlacement !== 'free' && config.groups.length > 1) {
+    const G = config.groups.length;
+    const k = clampNumber(config.groupsPerPlate, 1, G);
+    if (k >= G) return all;
+    const byId = new Map(all.map((t) => [t.id, t]));
+    const picked: TreatmentSpec[] = [];
+    for (let i = 0; i < k; i++) {
+      for (const tid of config.groups[(plateIndex * k + i) % G].treatmentIds) {
+        const t = byId.get(tid);
+        if (t) picked.push(t);
+      }
+    }
+    return picked;
+  }
+
   const T = all.length;
   const k = clampNumber(config.treatmentsPerPlate, 1, T);
   if (k >= T) return all;
   const picked: TreatmentSpec[] = [];
   for (let i = 0; i < k; i++) picked.push(all[(plateIndex * k + i) % T]);
   return picked;
+}
+
+/**
+ * Applies `groupPlacement: 'split-across-plates'`.
+ *
+ * "Repeat the curve on another plate" means the replication of a dose response
+ * *is* the plate series: each plate carries one well per dose point, and plate
+ * index is the replicate number. Left to itself the allocator would instead
+ * spread the spare wells evenly and put several wells of every dose on every
+ * plate, which is within-plate replication — a different, weaker design.
+ *
+ * @param treatments This plate's treatments.
+ * @param config Resolved config.
+ * @returns The same treatments, with curve members pinned to one well each
+ *   unless the caller pinned them explicitly.
+ */
+function applyGroupPlacement(
+  treatments: TreatmentSpec[],
+  config: ResolvedRandomizationConfig
+): TreatmentSpec[] {
+  if (config.groupPlacement !== 'split-across-plates') return treatments;
+  const inCurve = new Set<string>();
+  for (const g of config.groups) {
+    if (g.isCurve) for (const id of g.treatmentIds) inCurve.add(id);
+  }
+  if (inCurve.size === 0) return treatments;
+  return treatments.map((t) =>
+    inCurve.has(t.id) && t.wellsPerPlate === undefined ? { ...t, wellsPerPlate: 1 } : t
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -1125,6 +1238,29 @@ function transformLayout(
 // Simulated annealing optimizer
 // ---------------------------------------------------------------------------
 
+/**
+ * Positional covariates the dose-gradient term checks a curve against. A dose
+ * ordering that correlates with any of these is a curve that will inherit the
+ * corresponding plate artifact as a slope.
+ */
+const COVARIATE_COUNT = 4;
+
+/** Labels for the four covariates, in index order. */
+const COVARIATE_LABELS: DoseGradientStat['covariate'][] = [
+  'row',
+  'column',
+  'edgeDistance',
+  'dispenseOrder'
+];
+
+/** Value of covariate `c` at well index `i`. */
+function covariateAt(geom: PlateGeometry, c: number, i: number): number {
+  if (c === 0) return geom.rowOf[i];
+  if (c === 1) return geom.colOf[i];
+  if (c === 2) return geom.edgeDistance[i];
+  return geom.dispenseRank[i];
+}
+
 /** A previously generated plate, mapped into the current plate's level space. */
 interface PreviousPlate {
   /** well index → current-plate level index, or -1 if not comparable. */
@@ -1172,6 +1308,36 @@ class PlateOptimizer {
   private chiBlk = 0;
   private chiEdge = 0;
 
+  // Treatment-group balance (χ² over the curve factor, not the dose factor).
+  private groupOf: Int32Array;
+  private rankOf: Float64Array;
+  private G: number;
+  private nG: Float64Array;
+  private gRowCount: Float64Array;
+  private gColCount: Float64Array;
+  private gBlkCount: Float64Array;
+  private gEdgeCount: Float64Array;
+  private geRow: Float64Array;
+  private geCol: Float64Array;
+  private geBlk: Float64Array;
+  private geEdgeOn: Float64Array;
+  private geEdgeOff: Float64Array;
+  private gChiRow = 0;
+  private gChiCol = 0;
+  private gChiBlk = 0;
+  private gChiEdge = 0;
+
+  // Within-group dose gradient: Pearson r of dose step against position.
+  private gN: Float64Array;
+  private gSr: Float64Array;
+  private gSrr: Float64Array;
+  private gSx: Float64Array;
+  private gSxx: Float64Array;
+  private gSrx: Float64Array;
+  private gCost: Float64Array;
+  private gradTotal = 0;
+  private gradGroups = 0;
+
   // Cross-plate decorrelation.
   private prev: PreviousPlate[];
   private prevMatch: Float64Array;
@@ -1184,7 +1350,13 @@ class PlateOptimizer {
     tAt: Int32Array,
     levelCount: number,
     weights: CostWeights,
-    prev: PreviousPlate[]
+    prev: PreviousPlate[],
+    /** level index → treatment-group index, −1 for levels in no curve. */
+    groupOf?: Int32Array,
+    /** level index → dose step within its group. */
+    rankOf?: Float64Array,
+    /** Number of treatment groups. */
+    groupCount = 0
   ) {
     this.geom = geom;
     this.slots = slots;
@@ -1211,6 +1383,28 @@ class PlateOptimizer {
     this.prevExpected = new Float64Array(prev.length);
     this.pendingMatch = new Float64Array(prev.length);
 
+    this.groupOf = groupOf ?? new Int32Array(L).fill(-1);
+    this.rankOf = rankOf ?? new Float64Array(L);
+    this.G = Math.max(0, groupCount);
+    const G = this.G;
+    this.nG = new Float64Array(G);
+    this.gRowCount = new Float64Array(G * geom.rows);
+    this.gColCount = new Float64Array(G * geom.cols);
+    this.gBlkCount = new Float64Array(G * geom.blockCount);
+    this.gEdgeCount = new Float64Array(G);
+    this.geRow = new Float64Array(G * geom.rows);
+    this.geCol = new Float64Array(G * geom.cols);
+    this.geBlk = new Float64Array(G * geom.blockCount);
+    this.geEdgeOn = new Float64Array(G);
+    this.geEdgeOff = new Float64Array(G);
+    this.gN = new Float64Array(G);
+    this.gSr = new Float64Array(G);
+    this.gSrr = new Float64Array(G);
+    this.gSx = new Float64Array(COVARIATE_COUNT * G);
+    this.gSxx = new Float64Array(COVARIATE_COUNT * G);
+    this.gSrx = new Float64Array(COVARIATE_COUNT * G);
+    this.gCost = new Float64Array(G);
+
     this.recompute();
   }
 
@@ -1228,6 +1422,17 @@ class PlateOptimizer {
     this.colCount.fill(0);
     this.blkCount.fill(0);
     this.edgeCount.fill(0);
+    this.nG.fill(0);
+    this.gRowCount.fill(0);
+    this.gColCount.fill(0);
+    this.gBlkCount.fill(0);
+    this.gEdgeCount.fill(0);
+    this.gN.fill(0);
+    this.gSr.fill(0);
+    this.gSrr.fill(0);
+    this.gSx.fill(0);
+    this.gSxx.fill(0);
+    this.gSrx.fill(0);
 
     let grandEdge = 0;
     let grandDisp = 0;
@@ -1261,6 +1466,25 @@ class PlateOptimizer {
       this.colCount[t * cols + geom.colOf[i]] += 1;
       this.blkCount[t * nb + geom.blockOf[i]] += 1;
       if (geom.isEdge[i]) this.edgeCount[t] += 1;
+
+      const g = this.groupOf[t];
+      if (g < 0) continue;
+      const rank = this.rankOf[t];
+      this.nG[g] += 1;
+      this.gRowCount[g * rows + geom.rowOf[i]] += 1;
+      this.gColCount[g * cols + geom.colOf[i]] += 1;
+      this.gBlkCount[g * nb + geom.blockOf[i]] += 1;
+      if (geom.isEdge[i]) this.gEdgeCount[g] += 1;
+      this.gN[g] += 1;
+      this.gSr[g] += rank;
+      this.gSrr[g] += rank * rank;
+      for (let c = 0; c < COVARIATE_COUNT; c++) {
+        const x = covariateAt(geom, c, i);
+        const k = c * this.G + g;
+        this.gSx[k] += x;
+        this.gSxx[k] += x * x;
+        this.gSrx[k] += rank * x;
+      }
     }
 
     this.corrEdge = N > 0 ? (grandEdge * grandEdge) / N : 0;
@@ -1291,6 +1515,32 @@ class PlateOptimizer {
     this.chiBlk = this.fullChi(this.blkCount, this.eBlk);
     this.chiEdge = 0;
     for (let t = 0; t < L; t++) this.chiEdge += this.edgeCell(t, this.edgeCount[t]);
+
+    // Group-factor expectations use the same proportional-allocation model as
+    // the level terms, so the two χ² families stay on one scale.
+    for (let g = 0; g < this.G; g++) {
+      const share = N > 0 ? this.nG[g] / N : 0;
+      for (let r = 0; r < rows; r++) this.geRow[g * rows + r] = share * rowCap[r];
+      for (let c = 0; c < cols; c++) this.geCol[g * cols + c] = share * colCap[c];
+      for (let b = 0; b < nb; b++) this.geBlk[g * nb + b] = share * blkCap[b];
+      this.geEdgeOn[g] = share * edgeCap;
+      this.geEdgeOff[g] = share * (N - edgeCap);
+    }
+    this.gChiRow = this.fullChi(this.gRowCount, this.geRow);
+    this.gChiCol = this.fullChi(this.gColCount, this.geCol);
+    this.gChiBlk = this.fullChi(this.gBlkCount, this.geBlk);
+    this.gChiEdge = 0;
+    for (let g = 0; g < this.G; g++) this.gChiEdge += this.groupEdgeCell(g, this.gEdgeCount[g]);
+
+    this.gradTotal = 0;
+    this.gradGroups = 0;
+    for (let g = 0; g < this.G; g++) {
+      this.gCost[g] = this.groupGradient(g);
+      if (this.gN[g] >= 3) {
+        this.gradTotal += this.gCost[g];
+        this.gradGroups += 1;
+      }
+    }
 
     for (let p = 0; p < this.prev.length; p++) {
       const levelAt = this.prev[p].levelAt;
@@ -1338,6 +1588,94 @@ class PlateOptimizer {
     return v;
   }
 
+  /** χ² contribution of one group's edge/interior split. */
+  private groupEdgeCell(g: number, edgeN: number): number {
+    let v = 0;
+    const on = this.geEdgeOn[g];
+    const off = this.geEdgeOff[g];
+    if (on > 0) {
+      const d = edgeN - on;
+      v += (d * d) / on;
+    }
+    if (off > 0) {
+      const d = this.nG[g] - edgeN - off;
+      v += (d * d) / off;
+    }
+    return v;
+  }
+
+  /**
+   * Mean r² of dose step against the positional covariates, for one group.
+   *
+   * Covariates with no variance across the group's wells (a one-row group, or
+   * a constant dispense rank) are skipped rather than counted as perfectly
+   * uncorrelated, which would dilute the term.
+   */
+  private groupGradient(g: number): number {
+    const n = this.gN[g];
+    if (n < 3) return 0;
+    const varR = n * this.gSrr[g] - this.gSr[g] * this.gSr[g];
+    if (!(varR > 1e-12)) return 0;
+    let sum = 0;
+    let used = 0;
+    for (let c = 0; c < COVARIATE_COUNT; c++) {
+      const k = c * this.G + g;
+      const varX = n * this.gSxx[k] - this.gSx[k] * this.gSx[k];
+      if (!(varX > 1e-12)) continue;
+      const cov = n * this.gSrx[k] - this.gSr[g] * this.gSx[k];
+      sum += (cov * cov) / (varR * varX);
+      used += 1;
+    }
+    return used > 0 ? sum / used : 0;
+  }
+
+  /**
+   * Move the dose-gradient accumulators for a swap of levels `t1` at well `i`
+   * and `t2` at well `j`. `sign` of −1 undoes an application exactly, which is
+   * how {@link evaluateSwap} scores a move without committing it.
+   */
+  private applyGradient(i: number, j: number, t1: number, t2: number, sign: number): void {
+    const g1 = this.groupOf[t1];
+    const g2 = this.groupOf[t2];
+    if (g1 < 0 && g2 < 0) return;
+    const r1 = this.rankOf[t1];
+    const r2 = this.rankOf[t2];
+    for (let c = 0; c < COVARIATE_COUNT; c++) {
+      const xi = covariateAt(this.geom, c, i);
+      const xj = covariateAt(this.geom, c, j);
+      if (g1 === g2) {
+        // Same group: the well set is unchanged, only which rank sits where.
+        this.gSrx[c * this.G + g1] += (r1 - r2) * (xj - xi) * sign;
+        continue;
+      }
+      const dx = (xj - xi) * sign;
+      const dxx = (xj * xj - xi * xi) * sign;
+      if (g1 >= 0) {
+        const k = c * this.G + g1;
+        this.gSx[k] += dx;
+        this.gSxx[k] += dxx;
+        this.gSrx[k] += r1 * dx;
+      }
+      if (g2 >= 0) {
+        const k = c * this.G + g2;
+        this.gSx[k] -= dx;
+        this.gSxx[k] -= dxx;
+        this.gSrx[k] -= r2 * dx;
+      }
+    }
+  }
+
+  /** Recompute and re-bank the gradient cost of the (up to two) groups a swap touched. */
+  private refreshGradient(t1: number, t2: number): void {
+    const g1 = this.groupOf[t1];
+    const g2 = this.groupOf[t2];
+    for (const g of g1 === g2 ? [g1] : [g1, g2]) {
+      if (g < 0 || this.gN[g] < 3) continue;
+      this.gradTotal += this.groupGradient(g) - this.gCost[g];
+      this.gCost[g] = this.groupGradient(g);
+    }
+  }
+
   private cellDelta(
     count: Float64Array,
     expected: Float64Array,
@@ -1362,7 +1700,10 @@ class PlateOptimizer {
       columnBalance: this.chiCol / N,
       blockBalance: this.chiBlk / N,
       dispenseOrder: this.sstDisp > 0 ? Math.max(0, this.ssqDisp - this.corrDisp) / this.sstDisp : 0,
-      crossPlateDecorrelation: this.crossCost(this.prevMatch)
+      crossPlateDecorrelation: this.crossCost(this.prevMatch),
+      groupBalance:
+        this.G > 1 ? (this.gChiRow + this.gChiCol + this.gChiBlk + this.gChiEdge) / (4 * N) : 0,
+      doseGradient: this.gradGroups > 0 ? this.gradTotal / this.gradGroups : 0
     };
   }
 
@@ -1483,6 +1824,82 @@ class PlateOptimizer {
       }
     }
 
+    if (w.groupBalance > 0 && this.G > 1) {
+      const g1 = this.groupOf[t1];
+      const g2 = this.groupOf[t2];
+      // A swap inside one curve moves no group counts at all.
+      if (g1 !== g2) {
+        let d = 0;
+        const r1 = geom.rowOf[i];
+        const r2 = geom.rowOf[j];
+        if (r1 !== r2) {
+          if (g1 >= 0) {
+            d += this.cellDelta(this.gRowCount, this.geRow, g1 * rows + r1, -1);
+            d += this.cellDelta(this.gRowCount, this.geRow, g1 * rows + r2, +1);
+          }
+          if (g2 >= 0) {
+            d += this.cellDelta(this.gRowCount, this.geRow, g2 * rows + r2, -1);
+            d += this.cellDelta(this.gRowCount, this.geRow, g2 * rows + r1, +1);
+          }
+        }
+        const c1 = geom.colOf[i];
+        const c2 = geom.colOf[j];
+        if (c1 !== c2) {
+          if (g1 >= 0) {
+            d += this.cellDelta(this.gColCount, this.geCol, g1 * cols + c1, -1);
+            d += this.cellDelta(this.gColCount, this.geCol, g1 * cols + c2, +1);
+          }
+          if (g2 >= 0) {
+            d += this.cellDelta(this.gColCount, this.geCol, g2 * cols + c2, -1);
+            d += this.cellDelta(this.gColCount, this.geCol, g2 * cols + c1, +1);
+          }
+        }
+        const b1 = geom.blockOf[i];
+        const b2 = geom.blockOf[j];
+        if (b1 !== b2) {
+          if (g1 >= 0) {
+            d += this.cellDelta(this.gBlkCount, this.geBlk, g1 * nb + b1, -1);
+            d += this.cellDelta(this.gBlkCount, this.geBlk, g1 * nb + b2, +1);
+          }
+          if (g2 >= 0) {
+            d += this.cellDelta(this.gBlkCount, this.geBlk, g2 * nb + b2, -1);
+            d += this.cellDelta(this.gBlkCount, this.geBlk, g2 * nb + b1, +1);
+          }
+        }
+        const ge1 = geom.isEdge[i];
+        const ge2 = geom.isEdge[j];
+        if (ge1 !== ge2) {
+          const shift = ge2 - ge1;
+          if (g1 >= 0) {
+            d +=
+              this.groupEdgeCell(g1, this.gEdgeCount[g1] + shift) -
+              this.groupEdgeCell(g1, this.gEdgeCount[g1]);
+          }
+          if (g2 >= 0) {
+            d +=
+              this.groupEdgeCell(g2, this.gEdgeCount[g2] - shift) -
+              this.groupEdgeCell(g2, this.gEdgeCount[g2]);
+          }
+        }
+        delta += (w.groupBalance * d) / (4 * N);
+      }
+    }
+
+    if (w.doseGradient > 0 && this.G > 0 && this.gradGroups > 0) {
+      const g1 = this.groupOf[t1];
+      const g2 = this.groupOf[t2];
+      if (g1 >= 0 || g2 >= 0) {
+        const before =
+          (g1 >= 0 ? this.gCost[g1] : 0) + (g2 >= 0 && g2 !== g1 ? this.gCost[g2] : 0);
+        this.applyGradient(i, j, t1, t2, 1);
+        const after =
+          (g1 >= 0 ? this.groupGradient(g1) : 0) +
+          (g2 >= 0 && g2 !== g1 ? this.groupGradient(g2) : 0);
+        this.applyGradient(i, j, t1, t2, -1);
+        delta += (w.doseGradient * (after - before)) / this.gradGroups;
+      }
+    }
+
     if (w.crossPlateDecorrelation > 0 && this.prev.length > 0) {
       const before = this.crossCost(this.prevMatch);
       for (let p = 0; p < this.prev.length; p++) {
@@ -1589,6 +2006,72 @@ class PlateOptimizer {
       this.chiEdge += this.edgeCell(t2, this.edgeCount[t2]);
     }
 
+    // Group-factor counts. A swap inside one curve leaves them untouched.
+    const gg1 = this.groupOf[t1];
+    const gg2 = this.groupOf[t2];
+    if (this.G > 1 && gg1 !== gg2) {
+      if (r1 !== r2) {
+        if (gg1 >= 0) {
+          this.gChiRow += this.cellDelta(this.gRowCount, this.geRow, gg1 * rows + r1, -1);
+          this.gRowCount[gg1 * rows + r1] -= 1;
+          this.gChiRow += this.cellDelta(this.gRowCount, this.geRow, gg1 * rows + r2, +1);
+          this.gRowCount[gg1 * rows + r2] += 1;
+        }
+        if (gg2 >= 0) {
+          this.gChiRow += this.cellDelta(this.gRowCount, this.geRow, gg2 * rows + r2, -1);
+          this.gRowCount[gg2 * rows + r2] -= 1;
+          this.gChiRow += this.cellDelta(this.gRowCount, this.geRow, gg2 * rows + r1, +1);
+          this.gRowCount[gg2 * rows + r1] += 1;
+        }
+      }
+      if (c1 !== c2) {
+        if (gg1 >= 0) {
+          this.gChiCol += this.cellDelta(this.gColCount, this.geCol, gg1 * cols + c1, -1);
+          this.gColCount[gg1 * cols + c1] -= 1;
+          this.gChiCol += this.cellDelta(this.gColCount, this.geCol, gg1 * cols + c2, +1);
+          this.gColCount[gg1 * cols + c2] += 1;
+        }
+        if (gg2 >= 0) {
+          this.gChiCol += this.cellDelta(this.gColCount, this.geCol, gg2 * cols + c2, -1);
+          this.gColCount[gg2 * cols + c2] -= 1;
+          this.gChiCol += this.cellDelta(this.gColCount, this.geCol, gg2 * cols + c1, +1);
+          this.gColCount[gg2 * cols + c1] += 1;
+        }
+      }
+      if (b1 !== b2) {
+        if (gg1 >= 0) {
+          this.gChiBlk += this.cellDelta(this.gBlkCount, this.geBlk, gg1 * nb + b1, -1);
+          this.gBlkCount[gg1 * nb + b1] -= 1;
+          this.gChiBlk += this.cellDelta(this.gBlkCount, this.geBlk, gg1 * nb + b2, +1);
+          this.gBlkCount[gg1 * nb + b2] += 1;
+        }
+        if (gg2 >= 0) {
+          this.gChiBlk += this.cellDelta(this.gBlkCount, this.geBlk, gg2 * nb + b2, -1);
+          this.gBlkCount[gg2 * nb + b2] -= 1;
+          this.gChiBlk += this.cellDelta(this.gBlkCount, this.geBlk, gg2 * nb + b1, +1);
+          this.gBlkCount[gg2 * nb + b1] += 1;
+        }
+      }
+      if (e1 !== e2) {
+        const shift = e2 - e1;
+        if (gg1 >= 0) {
+          this.gChiEdge -= this.groupEdgeCell(gg1, this.gEdgeCount[gg1]);
+          this.gEdgeCount[gg1] += shift;
+          this.gChiEdge += this.groupEdgeCell(gg1, this.gEdgeCount[gg1]);
+        }
+        if (gg2 >= 0) {
+          this.gChiEdge -= this.groupEdgeCell(gg2, this.gEdgeCount[gg2]);
+          this.gEdgeCount[gg2] -= shift;
+          this.gChiEdge += this.groupEdgeCell(gg2, this.gEdgeCount[gg2]);
+        }
+      }
+    }
+
+    if (this.G > 0) {
+      this.applyGradient(i, j, t1, t2, 1);
+      this.refreshGradient(t1, t2);
+    }
+
     if (this.prev.length > 0 && this.weights.crossPlateDecorrelation > 0) {
       this.prevMatch.set(this.pendingMatch);
     } else if (this.prev.length > 0) {
@@ -1606,6 +2089,53 @@ class PlateOptimizer {
     this.tAt[i] = t2;
     this.tAt[j] = t1;
   }
+}
+
+/**
+ * Maps the annealer's level indices onto the treatment-group factor: which
+ * curve each level belongs to, and its dose step within that curve.
+ */
+interface LevelGrouping {
+  /** level index → group index, −1 for filler levels and standalone treatments. */
+  groupOf: Int32Array;
+  /** level index → dose step within its group. */
+  rankOf: Float64Array;
+  groupCount: number;
+  /** Group index → the group it came from, for diagnostics. */
+  groups: TreatmentGroup[];
+}
+
+/**
+ * Builds the level → group mapping for one plate's level list.
+ *
+ * Only multi-level groups (real dose curves) participate: a standalone
+ * treatment is already handled by the per-level balance terms, and counting it
+ * as a one-member group would just dilute the group statistics.
+ *
+ * @param levels The plate's design levels, in level-index order.
+ * @param groups All groups from the resolved config.
+ */
+function buildLevelGrouping(levels: DesignLevel[], groups: TreatmentGroup[]): LevelGrouping {
+  const curves = groups.filter((g) => g.isCurve);
+  const indexById = new Map(curves.map((g, i) => [g.id, i]));
+  const groupOf = new Int32Array(levels.length).fill(-1);
+  const rankOf = new Float64Array(levels.length);
+
+  levels.forEach((lv, i) => {
+    const spec = lv.spec;
+    if (!spec) return;
+    const gid = spec.groupId && spec.groupId.trim() ? spec.groupId.trim() : spec.id;
+    const gi = indexById.get(gid);
+    if (gi === undefined) return;
+    groupOf[i] = gi;
+    const declared = spec.groupOrder;
+    rankOf[i] =
+      typeof declared === 'number' && isFinite(declared)
+        ? declared
+        : Math.max(0, curves[gi].treatmentIds.indexOf(spec.id));
+  });
+
+  return { groupOf, rankOf, groupCount: curves.length, groups: curves };
 }
 
 /** Result of one annealing run. */
@@ -1639,9 +2169,20 @@ function anneal(
   weights: CostWeights,
   annealing: AnnealingConfig,
   prev: PreviousPlate[],
-  rng: Rng
+  rng: Rng,
+  grouping: LevelGrouping
 ): AnnealOutcome {
-  const opt = new PlateOptimizer(geom, slots, Int32Array.from(seedLayout), levelCount, weights, prev);
+  const opt = new PlateOptimizer(
+    geom,
+    slots,
+    Int32Array.from(seedLayout),
+    levelCount,
+    weights,
+    prev,
+    grouping.groupOf,
+    grouping.rankOf,
+    grouping.groupCount
+  );
   const seedCost = opt.cost();
   const N = slots.length;
   const iterations = resolveIterations(annealing, N);
@@ -1862,6 +2403,164 @@ function controlSpacingStats(
 }
 
 /** Classifies the row/column structure the layout was built from. */
+/**
+ * Two-sided p-value for a Pearson correlation, via the t transform
+ * `t = r sqrt((n-2)/(1-r²))` on n − 2 degrees of freedom.
+ */
+function correlationPValue(r: number, n: number): number {
+  if (n < 3) return 1;
+  const rr = Math.min(0.9999999999, Math.abs(r));
+  const denom = 1 - rr * rr;
+  if (!(denom > 0)) return 0;
+  const t = rr * Math.sqrt((n - 2) / denom);
+  // The square of a t on df is an F(1, df), so the existing F tail serves.
+  return fPValue(t * t, 1, n - 2);
+}
+
+/**
+ * Per-curve diagnostics: does the dose ordering of each group carry positional
+ * information, and are the group's wells spread over the plate?
+ *
+ * @param grouping Level → group mapping for this plate.
+ * @param geom Plate geometry.
+ * @param slots Movable well indices.
+ * @param tAt Level occupying each well.
+ * @param levels The plate's design levels.
+ * @returns One entry per curve that actually placed wells on this plate.
+ */
+function groupDiagnostics(
+  grouping: LevelGrouping,
+  geom: PlateGeometry,
+  slots: Int32Array,
+  tAt: Int32Array,
+  levels: DesignLevel[]
+): GroupDiagnostics[] {
+  const G = grouping.groupCount;
+  if (G === 0) return [];
+
+  const wells: number[][] = Array.from({ length: G }, () => []);
+  const ranks: number[][] = Array.from({ length: G }, () => []);
+  const levelsSeen: Set<number>[] = Array.from({ length: G }, () => new Set<number>());
+
+  for (let sIdx = 0; sIdx < slots.length; sIdx++) {
+    const i = slots[sIdx];
+    const t = tAt[i];
+    if (t < 0 || t >= levels.length) continue;
+    const g = grouping.groupOf[t];
+    if (g < 0) continue;
+    wells[g].push(i);
+    ranks[g].push(grouping.rankOf[t]);
+    levelsSeen[g].add(t);
+  }
+
+  const out: GroupDiagnostics[] = [];
+  for (let g = 0; g < G; g++) {
+    const idx = wells[g];
+    if (idx.length === 0) continue;
+    const n = idx.length;
+
+    const doseGradients: DoseGradientStat[] = [];
+    for (let c = 0; c < COVARIATE_COUNT; c++) {
+      let sr = 0;
+      let sx = 0;
+      let srr = 0;
+      let sxx = 0;
+      let srx = 0;
+      for (let k = 0; k < n; k++) {
+        const r = ranks[g][k];
+        const x = covariateAt(geom, c, idx[k]);
+        sr += r;
+        sx += x;
+        srr += r * r;
+        sxx += x * x;
+        srx += r * x;
+      }
+      const varR = n * srr - sr * sr;
+      const varX = n * sxx - sx * sx;
+      if (!(varR > 1e-12) || !(varX > 1e-12)) continue;
+      const r = (n * srx - sr * sx) / Math.sqrt(varR * varX);
+      const pValue = correlationPValue(r, n);
+      doseGradients.push({
+        covariate: COVARIATE_LABELS[c],
+        label: `Dose step vs ${COVARIATE_LABELS[c] === 'edgeDistance' ? 'distance to edge' : COVARIATE_LABELS[c] === 'dispenseOrder' ? 'dispense order' : COVARIATE_LABELS[c]}`,
+        r,
+        n,
+        pValue,
+        verdict: verdictFromP(pValue)
+      });
+    }
+
+    // Row / column spread of the whole curve, as a χ² against a flat expectation.
+    const rowCount = new Float64Array(geom.rows);
+    const colCount = new Float64Array(geom.cols);
+    const rowCap = new Float64Array(geom.rows);
+    const colCap = new Float64Array(geom.cols);
+    for (const i of idx) {
+      rowCount[geom.rowOf[i]] += 1;
+      colCount[geom.colOf[i]] += 1;
+    }
+    for (let sIdx = 0; sIdx < slots.length; sIdx++) {
+      rowCap[geom.rowOf[slots[sIdx]]] += 1;
+      colCap[geom.colOf[slots[sIdx]]] += 1;
+    }
+    const share = slots.length > 0 ? n / slots.length : 0;
+    const rowExpected = Array.from(rowCap, (cap) => share * cap);
+    const colExpected = Array.from(colCap, (cap) => share * cap);
+
+    const chi = (obs: Float64Array, exp: number[]) => {
+      let chi2 = 0;
+      let df = 0;
+      let maxDev = 0;
+      for (let k = 0; k < obs.length; k++) {
+        if (exp[k] <= 0) continue;
+        const d = obs[k] - exp[k];
+        chi2 += (d * d) / exp[k];
+        df += 1;
+        if (Math.abs(d) > maxDev) maxDev = Math.abs(d);
+      }
+      df = Math.max(1, df - 1);
+      const pValue = chiSquarePValue(chi2, df);
+      return {
+        chiSquare: chi2,
+        df,
+        pValue,
+        normalized: chi2 / df,
+        maxCellDeviation: maxDev,
+        verdict: verdictFromP(pValue)
+      };
+    };
+
+    const rowBalance: ImbalanceStat = { label: `${grouping.groups[g].label} across rows`, ...chi(rowCount, rowExpected) };
+    const columnBalance: ImbalanceStat = {
+      label: `${grouping.groups[g].label} across columns`,
+      ...chi(colCount, colExpected)
+    };
+
+    let rowsHit = 0;
+    let colsHit = 0;
+    for (let k = 0; k < geom.rows; k++) if (rowCount[k] > 0) rowsHit += 1;
+    for (let k = 0; k < geom.cols; k++) if (colCount[k] > 0) colsHit += 1;
+
+    out.push({
+      groupId: grouping.groups[g].id,
+      label: grouping.groups[g].label,
+      levelCount: levelsSeen[g].size,
+      wellCount: n,
+      doseGradients,
+      rowBalance,
+      columnBalance,
+      rowCoverage: geom.rows > 0 ? rowsHit / geom.rows : 0,
+      columnCoverage: geom.cols > 0 ? colsHit / geom.cols : 0,
+      verdict: worstVerdict([
+        ...doseGradients.map((d) => d.verdict),
+        rowBalance.verdict,
+        columnBalance.verdict
+      ])
+    });
+  }
+  return out;
+}
+
 function classifyDesign(
   levelCount: number,
   geom: PlateGeometry,
@@ -2015,7 +2714,10 @@ export function randomizePlates(
     }
     const slots = Int32Array.from(slotList);
 
-    const plateTreatments = treatmentsForPlate(config.treatments, p, config);
+    const plateTreatments = applyGroupPlacement(
+      treatmentsForPlate(config.treatments, p, config),
+      config
+    );
     const { levels, targets } = allocateWells(
       plateTreatments,
       slots.length,
@@ -2024,6 +2726,7 @@ export function randomizePlates(
       p === 0 ? warnings : []
     );
     const L = levels.length;
+    const grouping = buildLevelGrouping(levels, config.groups);
 
     // Map already-generated plates into this plate's level index space.
     const levelIndexById = new Map<string, number>();
@@ -2101,7 +2804,8 @@ export function randomizePlates(
         weights,
         config.annealing,
         prev,
-        restartRng
+        restartRng,
+        grouping
       );
       if (!bestOutcome || outcome.cost < bestOutcome.cost) bestOutcome = outcome;
     }
@@ -2155,7 +2859,17 @@ export function randomizePlates(
     }
 
     // --- Diagnostics -------------------------------------------------------
-    const optimizer = new PlateOptimizer(geom, slots, Int32Array.from(tAt), L, weights, prev);
+    const optimizer = new PlateOptimizer(
+      geom,
+      slots,
+      Int32Array.from(tAt),
+      L,
+      weights,
+      prev,
+      grouping.groupOf,
+      grouping.rankOf,
+      grouping.groupCount
+    );
     const cost = optimizer.breakdown();
 
     const rowValues = new Float64Array(geom.n);
@@ -2312,6 +3026,7 @@ export function randomizePlates(
       blockBalance,
       edgeBalance,
       edgeRows,
+      groups: groupDiagnostics(grouping, geom, slots, tAt, levels),
       rowSpread: spreadPerCell(rowCount, L, geom.rows, (c) => wellIdFor(c, 0).replace(/\d+$/, '')),
       columnSpread: spreadPerCell(colCount, L, geom.cols, (c) => String(c + 1)),
       controlSpacing: controlSpacingStats(geom, config.controls, controlPlan.wellsByControl),
@@ -2339,7 +3054,12 @@ export function randomizePlates(
     plateSlots.push(slots);
   }
 
-  const crossPlate = computeCrossPlateDiagnostics(geom, plateLevelIds, plateSlots);
+  const crossPlate = computeCrossPlateDiagnostics(
+    geom,
+    plateLevelIds,
+    plateSlots,
+    config.groups.filter((g) => g.isCurve)
+  );
 
   for (const plate of plates) {
     if (plate.diagnostics.verdict === 'confounded') {
@@ -2408,7 +3128,8 @@ export function reproduceLayout(
 function computeCrossPlateDiagnostics(
   geom: PlateGeometry,
   plateLevelIds: (string | null)[][],
-  plateSlots: Int32Array[]
+  plateSlots: Int32Array[],
+  groups: TreatmentGroup[]
 ): CrossPlateDiagnostics {
   const pairs: PlatePairAgreement[] = [];
   const P = plateLevelIds.length;
@@ -2476,11 +3197,39 @@ function computeCrossPlateDiagnostics(
     ? reps.reduce((s, v) => s + v, 0) / reps.length
     : 0;
 
+  // How each dose curve was spread over the plate series — the evidence for
+  // "the curve is repeated on another plate" (or deliberately is not).
+  const groupCoverage: GroupPlateCoverage[] = groups.map((g) => {
+    const wellsPerPlate = plateLevelIds.map((ids) => {
+      let n = 0;
+      for (const id of ids) if (id !== null && g.treatmentIds.includes(id)) n += 1;
+      return n;
+    });
+    const levelsPerPlate = plateLevelIds.map((ids) => {
+      const present = new Set<string>();
+      for (const id of ids) if (id !== null && g.treatmentIds.includes(id)) present.add(id);
+      return present.size;
+    });
+    const platesUsed = wellsPerPlate
+      .map((n, i) => (n > 0 ? i : -1))
+      .filter((i) => i >= 0);
+    return {
+      groupId: g.id,
+      label: g.label,
+      plates: platesUsed,
+      wellsPerPlate,
+      completeOnEveryPlate:
+        platesUsed.length > 0 &&
+        platesUsed.every((i) => levelsPerPlate[i] === g.treatmentIds.length)
+    };
+  });
+
   return {
     pairs,
     meanKappa,
     maxKappa,
     meanTreatmentReplication,
+    groupCoverage,
     verdict: worstVerdict(pairs.map((p) => p.verdict))
   };
 }
@@ -2503,6 +3252,14 @@ export function summarizeResult(result: RandomizationResult): string {
       ` (ring depth ${result.config.edgeRingDepth}), dispense=${result.config.dispenseOrder}`
   );
   lines.push(`Treatments: ${result.config.treatments.length}, controls: ${result.config.controls.length}`);
+  const curves = result.config.groups.filter((g) => g.isCurve);
+  if (curves.length > 0) {
+    lines.push(
+      `Dose curves: ${curves.length} (${curves.map((g) => `${g.label} x${g.treatmentIds.length}`).join(', ')}), ` +
+        `placement=${result.config.groupPlacement}` +
+        (result.config.blockMode === 'incomplete' ? `, ${result.config.groupsPerPlate} curve(s)/plate` : '')
+    );
+  }
   for (const plate of result.plates) {
     const d = plate.diagnostics;
     lines.push('');
@@ -2521,6 +3278,17 @@ export function summarizeResult(result: RandomizationResult): string {
         `col chi2=${d.columnBalance.chiSquare.toFixed(2)} (p=${d.columnBalance.pValue.toFixed(3)}), ` +
         `edge chi2=${d.edgeBalance.chiSquare.toFixed(2)} (p=${d.edgeBalance.pValue.toFixed(3)})`
     );
+    for (const g of d.groups) {
+      const worst = g.doseGradients.reduce(
+        (m, x) => (Math.abs(x.r) > Math.abs(m.r) ? x : m),
+        { r: 0, covariate: 'row', label: 'none', n: 0, pValue: 1, verdict: 'ok' as Verdict }
+      );
+      lines.push(
+        `  curve ${g.label} [${g.verdict}]: ${g.wellCount} wells, ${g.levelCount} dose(s), ` +
+          `worst dose gradient r=${worst.r.toFixed(3)} vs ${worst.covariate} (p=${worst.pValue.toFixed(3)}), ` +
+          `row/col coverage ${(g.rowCoverage * 100).toFixed(0)}%/${(g.columnCoverage * 100).toFixed(0)}%`
+      );
+    }
     lines.push(`  cost=${d.cost.total.toFixed(5)}`);
   }
   if (result.plates.length > 1) {
@@ -2529,6 +3297,13 @@ export function summarizeResult(result: RandomizationResult): string {
       `Cross-plate: mean kappa=${result.crossPlate.meanKappa.toFixed(4)}, ` +
         `max kappa=${result.crossPlate.maxKappa.toFixed(4)} [${result.crossPlate.verdict}]`
     );
+    for (const g of result.crossPlate.groupCoverage) {
+      lines.push(
+        `  ${g.label}: plates ${g.plates.map((i) => i + 1).join('/') || 'none'}, ` +
+          `wells/plate ${g.wellsPerPlate.join('/')}` +
+          (g.completeOnEveryPlate ? ', complete on every plate it uses' : ', SPLIT across plates')
+      );
+    }
   }
   if (result.warnings.length) {
     lines.push('');
@@ -2536,6 +3311,81 @@ export function summarizeResult(result: RandomizationResult): string {
     for (const w of result.warnings) lines.push(`  - ${w}`);
   }
   return lines.join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// Dose-curve construction
+// ---------------------------------------------------------------------------
+
+/** One dose–response curve, as the caller describes it. */
+export interface DoseCurveInput {
+  /** Compound / peptide identifier. One curve per entry. */
+  compoundId: string;
+  /** Display label for the curve. Defaults to `compoundId`. */
+  label?: string;
+  /**
+   * Dose points, highest first. Each becomes its own treatment, so the engine
+   * randomizes doses independently while still treating the curve as a unit.
+   */
+  concentrations: number[];
+  /** Units written to every well of the curve, e.g. `µM`. */
+  concentrationUnits?: string;
+  /** Optional cell type stamped on every well of the curve. */
+  cellType?: string;
+  /**
+   * Wells each dose point occupies on a plate. Omit to let the allocator
+   * decide, or leave it to `groupPlacement: 'split-across-plates'`, which pins
+   * it to one well per plate.
+   */
+  wellsPerDose?: number;
+}
+
+/**
+ * Expands dose–response curves into grouped {@link TreatmentSpec}s.
+ *
+ * This is the bridge between "four peptides at eight doses" and the design
+ * engine's level model: it produces 32 treatments carrying `groupId`,
+ * `groupOrder`, `concentration` and `dilutionStep`, so every dose is randomized
+ * on its own while the curve stays a unit for blocking, balance and the
+ * dose-gradient term.
+ *
+ * @param curves One entry per compound.
+ * @returns Treatments, ordered curve by curve, dose by dose.
+ *
+ * @example
+ * const treatments = buildDoseCurveTreatments([
+ *   { compoundId: 'PEP-001', concentrations: [10, 3.3, 1.1, 0.37], concentrationUnits: 'µM' }
+ * ]);
+ * treatments.length;          // 4
+ * treatments[0].groupId;      // 'PEP-001'
+ * treatments[3].groupOrder;   // 3
+ */
+export function buildDoseCurveTreatments(curves: DoseCurveInput[]): TreatmentSpec[] {
+  const out: TreatmentSpec[] = [];
+  for (const curve of curves) {
+    const groupId = curve.compoundId.trim();
+    if (!groupId) continue;
+    const groupLabel = curve.label?.trim() || groupId;
+    const doses = curve.concentrations.filter((c) => Number.isFinite(c) && c > 0);
+    doses.forEach((concentration, step) => {
+      out.push({
+        id: `${groupId}@${step}`,
+        label: `${groupLabel} ${concentration}${curve.concentrationUnits ? ` ${curve.concentrationUnits}` : ''}`,
+        groupId,
+        groupLabel,
+        groupOrder: step,
+        compound: groupId,
+        concentration: String(concentration),
+        ...(curve.concentrationUnits ? { concentrationUnits: curve.concentrationUnits } : {}),
+        ...(curve.cellType ? { cellType: curve.cellType } : {}),
+        dilutionStep: step,
+        ...(curve.wellsPerDose !== undefined && curve.wellsPerDose > 0
+          ? { wellsPerPlate: Math.round(curve.wellsPerDose) }
+          : {})
+      });
+    });
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -2770,6 +3620,134 @@ export function selfCheck(): SelfCheckResult {
       '384-well output fills the plate',
       wellCount > 350,
       `${wellCount} wells written (384 total, minus blanks)`
+    );
+  }
+
+  // --- Dose curves --------------------------------------------------------
+  {
+    const curves = buildDoseCurveTreatments([
+      { compoundId: 'PEP-A', concentrations: [10, 1, 0.1, 0.01], concentrationUnits: 'µM' },
+      { compoundId: 'PEP-B', concentrations: [10, 1, 0.1, 0.01], concentrationUnits: 'µM' }
+    ]);
+    const groups = deriveTreatmentGroups(curves);
+    add(
+      'Dose curves expand into grouped treatments',
+      curves.length === 8 && groups.length === 2 && groups.every((g) => g.isCurve && g.treatmentIds.length === 4),
+      `${curves.length} treatments in ${groups.length} curve(s)`
+    );
+
+    // The incremental cost model has to agree with a full recompute, or the
+    // annealer optimises a number that drifts away from the reported one. This
+    // exercises every term, group terms included, over random swaps.
+    const geom = buildPlateGeometry({ rows: 8, cols: 12 }, 1, 'column-major', { rows: 2, cols: 3 });
+    const levels: DesignLevel[] = curves.map((t) => ({
+      id: t.id,
+      label: t.label,
+      isFiller: false,
+      spec: t
+    }));
+    const grouping = buildLevelGrouping(levels, groups);
+    const slots = Int32Array.from(range(geom.n));
+    const tAt = new Int32Array(geom.n);
+    for (let i = 0; i < geom.n; i++) tAt[i] = i % levels.length;
+    const opt = new PlateOptimizer(
+      geom,
+      slots,
+      tAt,
+      levels.length,
+      DEFAULT_COST_WEIGHTS,
+      [],
+      grouping.groupOf,
+      grouping.rankOf,
+      grouping.groupCount
+    );
+    const rng = createRng('incremental-consistency');
+    let incremental = opt.cost();
+    let worstDrift = 0;
+    for (let k = 0; k < 400; k++) {
+      const a = rng.int(slots.length);
+      const b = rng.int(slots.length);
+      if (a === b || opt.tAt[slots[a]] === opt.tAt[slots[b]]) continue;
+      incremental += opt.evaluateSwap(a, b);
+      opt.commitSwap(a, b);
+    }
+    const reference = new PlateOptimizer(
+      geom,
+      slots,
+      Int32Array.from(opt.tAt),
+      levels.length,
+      DEFAULT_COST_WEIGHTS,
+      [],
+      grouping.groupOf,
+      grouping.rankOf,
+      grouping.groupCount
+    ).cost();
+    worstDrift = Math.abs(incremental - reference);
+    add(
+      'Incremental swap cost matches a full recompute',
+      worstDrift < 1e-6,
+      `after 400 swaps: incremental ${incremental.toFixed(9)} vs recomputed ${reference.toFixed(9)} (drift ${worstDrift.toExponential(2)})`
+    );
+  }
+
+  // --- Dose gradient ------------------------------------------------------
+  {
+    const treatments = buildDoseCurveTreatments(
+      ['C1', 'C2', 'C3', 'C4'].map((id) => ({
+        compoundId: id,
+        concentrations: [10, 3, 1, 0.3, 0.1, 0.03, 0.01, 0.003],
+        concentrationUnits: 'µM'
+      }))
+    );
+    const withTerm = randomizePlates(
+      { dimensions: { rows: 16, cols: 24 }, plates: 1, treatments },
+      'dose-gradient-check'
+    );
+    const worst = Math.max(
+      ...withTerm.plates[0].diagnostics.groups.flatMap((g) =>
+        g.doseGradients.map((d) => Math.abs(d.r))
+      )
+    );
+    add(
+      'Dose step carries no positional signal',
+      worst < 0.15,
+      `worst |r| over ${withTerm.plates[0].diagnostics.groups.length} curve(s) x 4 covariates: ${worst.toFixed(4)}`
+    );
+    add(
+      'Every dose level of a curve lands on every plate',
+      withTerm.crossPlate.groupCoverage.every((g) => g.completeOnEveryPlate),
+      withTerm.crossPlate.groupCoverage.map((g) => `${g.label}:${g.wellsPerPlate.join('/')}`).join(' ')
+    );
+  }
+
+  // --- Curve blocking -----------------------------------------------------
+  {
+    const treatments = buildDoseCurveTreatments(
+      ['B1', 'B2', 'B3', 'B4'].map((id) => ({
+        compoundId: id,
+        concentrations: [10, 1, 0.1, 0.01],
+        concentrationUnits: 'µM'
+      }))
+    );
+    const res = randomizePlates(
+      {
+        dimensions: { rows: 8, cols: 12 },
+        plates: 2,
+        treatments,
+        blockMode: 'incomplete',
+        groupsPerPlate: 2,
+        groupPlacement: 'keep-together'
+      },
+      'curve-blocking'
+    );
+    const perPlate = res.plates.map(
+      (pl) => pl.diagnostics.groups.filter((g) => g.wellCount > 0).length
+    );
+    const noneTruncated = res.crossPlate.groupCoverage.every((g) => g.completeOnEveryPlate);
+    add(
+      'Incomplete blocking allocates whole curves',
+      perPlate.every((n) => n === 2) && noneTruncated,
+      `curves per plate: ${perPlate.join(', ')}; no curve split across a plate boundary: ${noneTruncated}`
     );
   }
 

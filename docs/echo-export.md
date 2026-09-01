@@ -8,7 +8,9 @@ version and plate library before executing a pick list on an instrument.
 Implementation lives in:
 
 - `src/lib/compound-import.ts` — CSV/TSV parsing, column mapping, validation
-- `src/lib/echo-export.ts` — unit math, droplet rounding, transfer generation, serialisation
+- `src/lib/echo-units.ts` — instrument constants, unit conversion, droplet rounding
+- `src/lib/echo-export.ts` — transfer generation, validation, serialisation
+- `src/lib/intermediate-dilution.ts` — automatic intermediate dilution-plate planning
 - `src/components/CompoundImportPanel.tsx` — import UI
 - `src/components/EchoExportPanel.tsx` — parameters, preview, downloads
 
@@ -118,7 +120,7 @@ to the summary, and *excluded from the pick list CSV*) when:
 
 | Code | Condition |
 | --- | --- |
-| `below-min-transfer` | Rounded volume is below the minimum (default 2.5 nL = one droplet). The message reports the lowest dose achievable from that stock, so the user knows to make an intermediate dilution plate. |
+| `below-min-transfer` | Rounded volume is below the minimum (default 2.5 nL = one droplet) *and* automatic intermediate dilution could not reach the dose either (see §2.5). The message reports the lowest dose achievable from the resolved source. |
 | `above-max-transfer` | Rounded volume exceeds the configured maximum and transfer splitting is off. |
 | `target-exceeds-source` | Required volume is larger than the whole destination well volume — the stock is too dilute for the requested dose. |
 | `insufficient-source-volume` | Cumulative draw from that source well exceeds `stockVolume − deadVolume`. Transfers are accumulated in plan order, so the transfers that *do* fit are still emitted and the rest are rejected. |
@@ -144,6 +146,65 @@ run parameter:
 
 If the compound list has no stock volume column, source volume checking is
 disabled for those wells and the source-usage report says `UNKNOWN`.
+
+### 2.5 Intermediate dilution plates
+
+The Echo dilutes only by varying the transfer volume, so one source well can
+reach exactly one window of final concentrations:
+
+```
+[ minTransfer × C_stock / V_assay ,  maxTransfer × C_stock / V_assay ]
+```
+
+From a 10 mM stock into 40 µL, with a 2.5 nL droplet and a 1 % DMSO ceiling, that
+window is ≈ 0.625 µM → 100 µM: about 160-fold, or seven 2-fold steps. Most
+dose-response curves are wider than that. The answer — and what Echo Dose
+Response does — is an **intermediate dilution plate**: a few wells of pre-diluted
+compound that act as the source for the low end of each curve.
+
+When *Intermediate dilution plates* is enabled (the default),
+`planIntermediateDilutions` runs before any transfer is costed and:
+
+1. works out, per compound, which requested doses fall below the stock's window;
+2. picks the fewest dilution **tiers** that bring them back inside an executable
+   window, placing the highest still-unreachable dose at the *top* of each tier's
+   window so every transfer drawn from it is as large — and as precise — as
+   possible;
+3. **cascades** tier → tier when one dilution step cannot span the required fold
+   (a step is limited to `prepVolume / minTransfer`, e.g. 2000× for 5 µL wells);
+4. lays the tiers out on one or more intermediate plates;
+5. emits the **preparation transfers** — compound plus diluent — that build them.
+
+Two properties are worth stating explicitly:
+
+- **Achieved, not nominal.** The preparation volumes are droplet-quantised, so an
+  intermediate well rarely lands exactly on its nominal concentration. Every
+  downstream assay transfer is computed from the concentration the well
+  *actually* reaches, and the fold is re-fitted if rounding would push the top
+  dose past the ceiling. Nominal and achieved are both reported.
+- **Preparation draws are booked first.** Volume taken out of a stock well to
+  build an intermediate counts against that well's usable volume before any assay
+  transfer is committed, so `insufficient-source-volume` stays accurate.
+
+Relevant settings:
+
+| Setting | Effect |
+| --- | --- |
+| `prepMode` | `echo` emits acoustic preparation transfers; `manual` plans the same plate but leaves the preparation to a liquid handler or hand pipetting. |
+| `plateType` | Fluid type of the intermediate plate when drawn *from*. Its dead volume is subtracted from `prepVolume` to give the usable volume. |
+| `prepVolume` | Total volume per intermediate well, dead volume included. Also sets the deepest single dilution step. |
+| `maxTiersPerCompound` | Cap on tiers per compound. Doses still unreachable at the cap are reported as errors, never silently dropped. |
+| `minDropletsPerTransfer` | Smallest droplet count a planned assay transfer may use. Raising it pushes the bottom of a curve onto its own, more dilute tier instead of squeezing it out of the tier above. |
+| `respectVehicleCeiling` | Plan against `maxVehicleFractionPercent` of the well volume as well as the hard maximum. |
+| `roundFolds` | Prefer legible folds (10×, 25×, 100×) — but only when they serve the same doses and stay inside `concentrationTolerancePercent`. |
+
+A cascade means the intermediate plate is built in more than one pass: the plate
+must be re-seated, mixed and spun between passes. The exporter warns with
+`dilution-cascade-stages` and reports the pass count per tier.
+
+Diluting cannot fix a stock that is too *weak* for a requested dose — that needs
+a more concentrated stock — so those doses stay direct transfers and are reported
+by `target-exceeds-source` or a vehicle-load warning.
 
 ### Transfer splitting
 
@@ -240,6 +301,27 @@ Two modes:
    naming a compound that is not in the list raise a `compound-not-in-list`
    error rather than being dropped.
 
+### 3.5 Intermediate prep pick list — `<prefix>_<date>_intermediate_prep.csv`
+
+Present only when intermediate dilutions were planned and `prepMode` is `echo`.
+Same column set as the main pick list. **Run this first**, then mix and spin the
+intermediate plate, then run the assay pick list. Rows carry `transferType`
+`intermediate-prep` (compound) or `intermediate-diluent` (vehicle).
+
+### 3.6 Intermediate map — `<prefix>_<date>_intermediate_map.csv`
+
+One row per prepared intermediate well: plate, well, compound, tier, preparation
+pass, fold from stock, fold from parent, parent plate/well, nominal and achieved
+concentration, the parent and diluent volumes, prepared/dead/usable volume, the
+volume downstream transfers draw, and the doses it serves.
+
+### 3.7 Intermediate prep worksheet — `<prefix>_<date>_intermediate_worksheet.csv`
+
+The same plate expressed as bench instructions in µL: take *x* µL from this
+plate/well, add *y* µL diluent, final volume and concentration. Useful as a
+record even when the Echo builds the plate, and required when `prepMode` is
+`manual`.
+
 ### DMSO backfill
 
 When enabled, each destination well that received compound is topped up to a
@@ -282,6 +364,16 @@ software version:
    run parameter if the fluid type is not auto-recognised.
 8. **Transfer Volume units.** The pick list writes nanolitres. Confirm your Echo
    software is configured to interpret the column as nL.
+9. **Intermediate plate names and working volumes.** The preparation pick list
+   dispenses *into* the intermediate plate under
+   `intermediate.destinationPlateTypeName` and later draws *from* it under
+   `intermediate.plateType`. Both must exist in your plate library, and the
+   preparation volume must fit the plate's real working volume — the tool checks
+   against a nominal table (384PP 65 µL, 384LDV 14 µL, 6RES 2800 µL) that may not
+   match your consumables.
+10. **Mixing between preparation passes.** An intermediate well is assumed to be
+    homogeneous before it is drawn from. Acoustic dispensing does not mix; a
+    cascade in particular needs the plate spun and mixed between passes.
 
 ---
 
