@@ -235,17 +235,22 @@ export const DesignTemplatePanel: React.FC<DesignTemplatePanelProps> = ({
       },
       {
         label: 'Dose curves',
-        value: t.randomization.enabled
-          ? t.randomization.groupPlacement === 'split-across-plates'
-            ? 'one replicate per plate (repeat on another plate)'
-            : t.randomization.groupPlacement === 'keep-together'
-              ? `whole curves per plate${
-                  t.randomization.blockMode === 'incomplete'
-                    ? `, ${t.randomization.groupsPerPlate} per plate`
-                    : ''
-                }`
-              : 'no curve constraint'
-          : 'not pre-loaded',
+        value: !t.randomization.enabled
+          ? 'not pre-loaded'
+          : [
+              t.randomization.platesPerCurve > 0 && t.randomization.platesPerCurve < t.randomization.plates
+                ? `each curve on ${t.randomization.platesPerCurve} of ${t.randomization.plates} plates`
+                : `each curve on all ${t.randomization.plates} plate(s)`,
+              t.randomization.groupPlacement === 'split-across-plates'
+                ? 'one well per dose per plate'
+                : t.randomization.groupPlacement === 'keep-together'
+                  ? `whole curves per plate${
+                      t.randomization.blockMode === 'incomplete'
+                        ? `, ${t.randomization.groupsPerPlate} per plate`
+                        : ''
+                    }`
+                  : 'no curve constraint',
+            ].join(' · '),
       },
     ];
     return rows;

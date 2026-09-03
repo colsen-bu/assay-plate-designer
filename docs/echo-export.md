@@ -171,7 +171,9 @@ When *Intermediate dilution plates* is enabled (the default),
    window so every transfer drawn from it is as large — and as precise — as
    possible;
 3. **cascades** tier → tier when one dilution step cannot span the required fold
-   (a step is limited to `prepVolume / minTransfer`, e.g. 2000× for 5 µL wells);
+   (a step is limited to `prepVolume / precision floor`, e.g. 200× for 5 µL wells
+   at 10 droplets), always building from the *shallowest* source that can reach,
+   since every extra preparation pass means re-seating and mixing the plate;
 4. lays the tiers out on one or more intermediate plates;
 5. emits the **preparation transfers** — compound plus diluent — that build them.
 
@@ -193,8 +195,8 @@ Relevant settings:
 | `prepMode` | `echo` emits acoustic preparation transfers; `manual` plans the same plate but leaves the preparation to a liquid handler or hand pipetting. |
 | `plateType` | Fluid type of the intermediate plate when drawn *from*. Its dead volume is subtracted from `prepVolume` to give the usable volume. |
 | `prepVolume` | Total volume per intermediate well, dead volume included. Also sets the deepest single dilution step. |
-| `maxTiersPerCompound` | Cap on tiers per compound. Doses still unreachable at the cap are reported as errors, never silently dropped. |
-| `minDropletsPerTransfer` | Smallest droplet count a planned assay transfer may use. Raising it pushes the bottom of a curve onto its own, more dilute tier instead of squeezing it out of the tier above. |
+| `maxTiersPerCompound` | Cap on tiers per compound (default 8). A wide curve legitimately needs several — a 10-point 1:4 series spans 262,000-fold and takes about five. Doses still unreachable at the cap are reported as errors, never silently dropped. |
+| `minDropletsPerTransfer` | Smallest droplet count a planned assay *or preparation* transfer may use — the accuracy knob. Nearest-droplet rounding moves a transfer by at most half a droplet, so `N` droplets means at most `50 / N` percent concentration error. The default of 10 holds every dose inside 5 %; 2 would permit 25 %, enough to shift a fitted EC50. Raising it narrows each tier's window and so costs more tiers. |
 | `respectVehicleCeiling` | Plan against `maxVehicleFractionPercent` of the well volume as well as the hard maximum. |
 | `roundFolds` | Prefer legible folds (10×, 25×, 100×) — but only when they serve the same doses and stay inside `concentrationTolerancePercent`. |
 

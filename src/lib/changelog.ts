@@ -17,6 +17,13 @@ export const CHANGELOG: ChangelogEntry[] = [
       "Curve placement across plates is explicit: repeat the whole curve on every plate, repeat one replicate per plate, or switch the curve constraint off — incomplete blocking allocates whole curves, never a truncated one",
       "Per-curve diagnostics report dose-vs-position correlation, plate reach, and how each curve was spread over the plate series",
       "Run templates gained an 'intermediate' section and dose-curve generation, so a full dose-response run is expressible in one file",
+      "New 'plates per curve' setting: say directly that each curve is repeated on 2 of 4 plates, instead of hand-computing a block size that goes silently wrong when the numbers do not divide",
+      "Curves are spread over the plate series by seeded least-loaded assignment, so plate loads differ by at most one curve and the plate pairings vary rather than every curve sharing the same pair",
+      "Intermediate dilution now defaults to 10 droplets minimum per transfer (at most 5% rounding error) instead of 2 (up to 25%), and allows up to 8 tiers per compound, so a wide curve is accurate rather than merely executable",
+      "Intermediate plates are built from the shallowest source that can reach, minimising the number of preparation passes that need the plate re-seated and mixed",
+      "Fixed: a design whose curves are spread over a subset of the plates was rejected on upload, because the well-count check assumed every curve landed on every plate",
+      "Fixed: empty filler wells were counted as cross-plate agreement, which made a sparse multi-plate design look confounded when it was not",
+      "A backfill target set below the largest compound transfer now reports one actionable warning naming the volume to use, instead of one warning per affected well",
     ],
   },
   {

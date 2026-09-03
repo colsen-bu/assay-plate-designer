@@ -247,6 +247,7 @@ export interface TemplateRandomization {
   fillEmptyWells: boolean;
   groupPlacement: GroupPlacement;
   groupsPerPlate: number;
+  platesPerCurve: number;
   doseCurves: TemplateDoseCurves;
   treatments: TemplateTreatment[];
   controls: TemplateControl[];
@@ -453,6 +454,7 @@ export const TEMPLATE_SECTION_KEYS: Readonly<Record<string, readonly string[]>> 
     'fillEmptyWells',
     'groupPlacement',
     'groupsPerPlate',
+    'platesPerCurve',
     'doseCurves',
     'treatments',
     'controls',
@@ -593,6 +595,7 @@ export function createDefaultTemplate(plateType: 96 | 384 = 384): DesignTemplate
       fillEmptyWells: false,
       groupPlacement: 'keep-together',
       groupsPerPlate: 4,
+      platesPerCurve: 0,
       doseCurves: { enabled: false, compounds: [], wellsPerDose: 0, cellType: '' },
       treatments: [],
       controls: [],
@@ -1464,6 +1467,11 @@ export function parseDesignTemplate(input: string | unknown): TemplateParseResul
       max: 1536,
       integer: true,
     }),
+    platesPerCurve: num(r, randBag, 'platesPerCurve', 'randomization', base.randomization.platesPerCurve, {
+      min: 0,
+      max: 96,
+      integer: true,
+    }),
     doseCurves,
     seed: str(r, randBag, 'seed', 'randomization', ''),
     plates: num(r, randBag, 'plates', 'randomization', base.randomization.plates, { min: 1, max: 96, integer: true }),
@@ -1563,21 +1571,48 @@ export function parseDesignTemplate(input: string | unknown): TemplateParseResul
     }
   }
   // Curves generated from `compounds x dose` claim `wellsPerDose` wells each.
-  const generatedWells = randomization.doseCurves.enabled
-    ? (randomization.doseCurves.compounds.length || compounds.length) *
-      (dose.mode === 'titration' ? dose.steps : dose.fixedConcentrations.length) *
-      Math.max(randomization.doseCurves.wellsPerDose, 1)
-    : 0;
+  // Wells per plate, not wells in total: a curve that is repeated on some of the
+  // plates only occupies those, so counting every curve against every plate
+  // would reject designs that fit comfortably.
+  const curveCount = randomization.doseCurves.compounds.length || compounds.length;
+  const dosePoints = dose.mode === 'titration' ? dose.steps : dose.fixedConcentrations.length;
+  const wellsPerDose =
+    randomization.groupPlacement === 'split-across-plates'
+      ? 1
+      : Math.max(randomization.doseCurves.wellsPerDose, 1);
+
+  /** How many curves land on any one plate. */
+  let curvesPerPlate = curveCount;
+  if (randomization.platesPerCurve > 0 && randomization.platesPerCurve < randomization.plates) {
+    curvesPerPlate = Math.ceil((curveCount * randomization.platesPerCurve) / randomization.plates);
+  } else if (randomization.blockMode === 'incomplete' && randomization.groupPlacement !== 'free') {
+    curvesPerPlate = Math.min(curveCount, randomization.groupsPerPlate);
+  }
+
+  const generatedWells = randomization.doseCurves.enabled ? curvesPerPlate * dosePoints * wellsPerDose : 0;
+  // Hand-written treatments are already stated per plate; scale them by the same
+  // share when the curves they belong to are spread over a subset of plates.
+  const listedShare =
+    randomization.platesPerCurve > 0 && randomization.platesPerCurve < randomization.plates
+      ? randomization.platesPerCurve / randomization.plates
+      : 1;
+  const listedWells = randomization.doseCurves.enabled
+    ? 0
+    : Math.ceil(randomization.treatments.reduce((s, t) => s + (t.wellsPerPlate ?? 0), 0) * listedShare);
+
   const randWells =
-    generatedWells +
-    (randomization.doseCurves.enabled
-      ? 0
-      : randomization.treatments.reduce((s, t) => s + (t.wellsPerPlate ?? 0), 0)) +
-    randomization.controls.reduce((s, c) => s + c.wellsPerPlate, 0);
+    generatedWells + listedWells + randomization.controls.reduce((s, c) => s + c.wellsPerPlate, 0);
   if (randomization.enabled && randWells > usable) {
+    const how = randomization.doseCurves.enabled
+      ? `${curvesPerPlate} curve(s) x ${dosePoints} dose(s) x ${wellsPerDose} well(s), plus controls`
+      : 'treatments plus controls';
+    const advice =
+      randomization.platesPerCurve > 0
+        ? 'Raise randomization.plates, or lower platesPerCurve / wellsPerDose.'
+        : `Set randomization.platesPerCurve (e.g. 2 of ${randomization.plates}) so each curve is repeated on a subset of the plates, raise randomization.plates, or lower doseCurves.wellsPerDose.`;
     r.error(
       'randomization.treatments',
-      `The treatments and controls ask for ${randWells} wells per plate but only ${usable} are available on a ${format}-well plate.`
+      `This design needs ${randWells} wells on every plate (${how}) but only ${usable} are available on a ${format}-well plate. ${advice}`
     );
   }
 

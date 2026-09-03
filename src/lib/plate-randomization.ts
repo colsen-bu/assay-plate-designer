@@ -480,6 +480,13 @@ export function deriveTreatmentGroups(treatments: TreatmentSpec[]): TreatmentGro
   });
 }
 
+/**
+ * Level id of the spatially-balanced "empty" filler. Not a treatment: it is
+ * excluded from cross-plate agreement, because two plates leaving the same well
+ * blank is not the spatial aliasing that statistic exists to detect.
+ */
+const FILLER_LEVEL_ID = '__empty__';
+
 function defaultBlockGrid(dims: PlateDimensions): PlateDimensions {
   return {
     rows: clampNumber(Math.round(dims.rows / 4), 1, dims.rows),
@@ -550,6 +557,7 @@ export function resolveRandomizationConfig(
       1,
       Math.max(1, groups.length)
     ),
+    platesPerCurve: clampNumber(Math.round(input.platesPerCurve ?? 0), 0, plates),
     replicateStrategy: input.replicateStrategy ?? 'reoptimized',
     blockGrid: input.blockGrid ?? defaultBlockGrid(dimensions),
     fillEmptyWells: input.fillEmptyWells ?? true,
@@ -629,7 +637,7 @@ function allocateWells(
 
   if (treatments.length === 0) {
     if (assignable > 0 && fillEmptyWells) {
-      levels.push({ id: '__empty__', label: 'Empty', isFiller: true });
+      levels.push({ id: FILLER_LEVEL_ID, label: 'Empty', isFiller: true });
       targets.push(assignable);
     }
     return { levels, targets };
@@ -690,7 +698,7 @@ function allocateWells(
 
   if (remaining > 0) {
     if (fillEmptyWells) {
-      levels.push({ id: '__empty__', label: 'Empty', isFiller: true });
+      levels.push({ id: FILLER_LEVEL_ID, label: 'Empty', isFiller: true });
       targets.push(remaining);
     } else {
       // Spread the surplus over the treatments so nothing is left unassigned.
@@ -716,8 +724,25 @@ function allocateWells(
 function treatmentsForPlate(
   all: TreatmentSpec[],
   plateIndex: number,
-  config: ResolvedRandomizationConfig
+  config: ResolvedRandomizationConfig,
+  groupPlates: Map<string, Set<number>> | null
 ): TreatmentSpec[] {
+  // An explicit `platesPerCurve` decides membership on its own — it is a
+  // statement about replication, not about block size, so it applies whether or
+  // not `blockMode` is `incomplete`.
+  if (groupPlates) {
+    const byId = new Map(all.map((t) => [t.id, t]));
+    const picked: TreatmentSpec[] = [];
+    for (const group of config.groups) {
+      if (!groupPlates.get(group.id)?.has(plateIndex)) continue;
+      for (const tid of group.treatmentIds) {
+        const t = byId.get(tid);
+        if (t) picked.push(t);
+      }
+    }
+    return picked;
+  }
+
   if (config.blockMode === 'complete') return all;
 
   // With curves kept together, the incomplete block is over *groups*: a plate
@@ -745,6 +770,47 @@ function treatmentsForPlate(
   const picked: TreatmentSpec[] = [];
   for (let i = 0; i < k; i++) picked.push(all[(plateIndex * k + i) % T]);
   return picked;
+}
+
+/**
+ * Decides which plates each curve appears on when `platesPerCurve` asks for
+ * fewer than all of them.
+ *
+ * Curves are taken in seeded order and each one claims the `platesPerCurve`
+ * least-loaded plates, ties broken by a seeded shuffle. That keeps plate loads
+ * within one curve of each other and, because the tie-break is random, spreads
+ * the plate *pairings* around instead of pairing every curve the same way — a
+ * fixed pairing would confound curve with plate pair, which is the thing
+ * replicating across plates is meant to avoid.
+ *
+ * @returns group id → plate indices, or null when every curve goes on every plate.
+ */
+function assignGroupsToPlates(
+  config: ResolvedRandomizationConfig,
+  rng: Rng,
+  warnings: string[]
+): Map<string, Set<number>> | null {
+  const perCurve = Math.round(config.platesPerCurve);
+  if (!(perCurve > 0) || perCurve >= config.plates) return null;
+  if (config.groups.length === 0) return null;
+
+  const load = new Array(config.plates).fill(0);
+  const out = new Map<string, Set<number>>();
+  for (const group of rng.shuffled(config.groups)) {
+    // Stable sort keeps the shuffled order among plates of equal load.
+    const order = rng.shuffled(range(config.plates)).sort((a, b) => load[a] - load[b]);
+    const picked = order.slice(0, perCurve);
+    for (const p of picked) load[p] += 1;
+    out.set(group.id, new Set(picked));
+  }
+
+  const min = Math.min(...load);
+  const max = Math.max(...load);
+  warnings.push(
+    `Each of the ${config.groups.length} curve(s) is placed on ${perCurve} of ${config.plates} plates; ` +
+      `plates carry ${min === max ? String(min) : `${min}-${max}`} curve(s) each.`
+  );
+  return out;
 }
 
 /**
@@ -2690,6 +2756,13 @@ export function randomizePlates(
     ? null
     : planControls(geom, config, excluded, createRng(deriveSeed(masterSeed, 'controls')), warnings);
 
+  // Which plates each curve appears on, when the caller asked for fewer than all.
+  const groupPlates = assignGroupsToPlates(
+    config,
+    createRng(deriveSeed(masterSeed, 'group-plates')),
+    warnings
+  );
+
   const legendCounts = new Map<string, number>();
 
   for (let p = 0; p < config.plates; p++) {
@@ -2715,7 +2788,7 @@ export function randomizePlates(
     const slots = Int32Array.from(slotList);
 
     const plateTreatments = applyGroupPlacement(
-      treatmentsForPlate(config.treatments, p, config),
+      treatmentsForPlate(config.treatments, p, config, groupPlates),
       config
     );
     const { levels, targets } = allocateWells(
@@ -3141,7 +3214,19 @@ function computeCrossPlateDiagnostics(
       const slotsA = new Set<number>(Array.from(plateSlots[a]));
       const shared: number[] = [];
       for (const i of Array.from(plateSlots[b])) {
-        if (slotsA.has(i) && idsA[i] !== null && idsB[i] !== null) shared.push(i);
+        // Filler is not a treatment; counting two plates that are both blank at
+        // a well as "agreement" makes a sparse design look aliased when it is
+        // not — and a design that repeats each curve on a subset of the plates
+        // is mostly filler by construction.
+        if (
+          slotsA.has(i) &&
+          idsA[i] !== null &&
+          idsB[i] !== null &&
+          idsA[i] !== FILLER_LEVEL_ID &&
+          idsB[i] !== FILLER_LEVEL_ID
+        ) {
+          shared.push(i);
+        }
       }
       const n = shared.length;
       if (n === 0) {
@@ -3187,7 +3272,7 @@ function computeCrossPlateDiagnostics(
   const seen = new Map<string, Set<number>>();
   plateLevelIds.forEach((ids, p) => {
     for (const id of ids) {
-      if (id === null || id === '__empty__') continue;
+      if (id === null || id === FILLER_LEVEL_ID) continue;
       if (!seen.has(id)) seen.set(id, new Set());
       seen.get(id)!.add(p);
     }
@@ -3748,6 +3833,61 @@ export function selfCheck(): SelfCheckResult {
       'Incomplete blocking allocates whole curves',
       perPlate.every((n) => n === 2) && noneTruncated,
       `curves per plate: ${perPlate.join(', ')}; no curve split across a plate boundary: ${noneTruncated}`
+    );
+  }
+
+  // --- Curves repeated on a subset of the plates --------------------------
+  {
+    // 47 curves, each on 2 of 4 plates: the shape that "run every curve in
+    // duplicate on separate plates" actually asks for. 47 does not divide 4, so
+    // this also pins the behaviour when the numbers do not come out even.
+    const treatments = buildDoseCurveTreatments(
+      range(47).map((i) => ({
+        compoundId: `CPD-${i + 1}`,
+        concentrations: [10, 2.5, 0.625, 0.156, 0.039],
+        concentrationUnits: 'µM'
+      }))
+    );
+    const res = randomizePlates(
+      {
+        dimensions: { rows: 16, cols: 24 },
+        plates: 4,
+        treatments,
+        platesPerCurve: 2,
+        groupPlacement: 'split-across-plates',
+        annealing: { iterations: 2000, restarts: 1, initialTemperature: 'auto', finalTemperature: 'auto' }
+      },
+      'plates-per-curve'
+    );
+    const cov = res.crossPlate.groupCoverage;
+    add(
+      'each curve lands on exactly the requested number of plates',
+      cov.length === 47 && cov.every((g) => g.plates.length === 2),
+      `plate counts: ${Array.from(new Set(cov.map((g) => g.plates.length))).join(', ')}`
+    );
+    add(
+      'a curve is never split across the plates it uses',
+      cov.every((g) => g.completeOnEveryPlate),
+      `${cov.filter((g) => !g.completeOnEveryPlate).length} truncated curve(s)`
+    );
+    const load = [0, 0, 0, 0];
+    for (const g of cov) g.plates.forEach((p) => (load[p] += 1));
+    add(
+      'curves are spread evenly over the plate series',
+      Math.max(...load) - Math.min(...load) <= 1 &&
+        load.reduce((a, b) => a + b, 0) === 47 * 2,
+      `curves per plate: ${load.join(', ')}`
+    );
+    const pairings = new Set(cov.map((g) => g.plates.join('+')));
+    add(
+      'plate pairings vary rather than repeating one pair',
+      pairings.size > 2,
+      `${pairings.size} distinct pairing(s): ${Array.from(pairings).join(' ')}`
+    );
+    add(
+      'empty filler does not inflate cross-plate agreement',
+      res.crossPlate.maxKappa < 0.15,
+      `max kappa=${res.crossPlate.maxKappa.toFixed(4)} over ${res.crossPlate.pairs.length} pair(s)`
     );
   }
 

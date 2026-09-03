@@ -115,10 +115,15 @@ export interface IntermediateDilutionConfig {
   /** Hard cap on dilution tiers created per compound. */
   maxTiersPerCompound: number;
   /**
-   * Smallest number of droplets any planned assay transfer may use. One droplet
-   * is executable but has the worst relative precision, so requiring two or
-   * more pushes the bottom of a curve onto its own, more dilute tier instead of
-   * squeezing it out of the tier above. 1 disables the constraint.
+   * Smallest number of droplets any planned assay transfer may use — the single
+   * knob that sets how accurate the bottom of a curve is allowed to be.
+   *
+   * Nearest-droplet rounding moves a transfer by at most half a droplet, so a
+   * transfer of `N` droplets carries at most `50 / N` percent concentration
+   * error. N = 2 permits 25 %, which is enough to shift a fitted EC50; N = 10
+   * holds every dose inside 5 %, matching the default
+   * `concentrationTolerancePercent`. Raising it makes each tier's usable window
+   * narrower and so costs more tiers.
    */
   minDropletsPerTransfer: number;
   /**
@@ -161,8 +166,8 @@ export function createDefaultIntermediateDilutionConfig(): IntermediateDilutionC
       wellVolume: 0,
       wellVolumeUnits: 'µL',
     },
-    maxTiersPerCompound: 4,
-    minDropletsPerTransfer: 2,
+    maxTiersPerCompound: 8,
+    minDropletsPerTransfer: 10,
     respectVehicleCeiling: true,
     roundFolds: true,
   };
@@ -453,9 +458,26 @@ export function planIntermediateDilutions(
     });
   }
 
-  // The most a single acoustic dilution step can span: one droplet of parent
-  // into a full intermediate well.
-  const maxStepFold = prepVolNl / win.minNl;
+  const impliedErrorPercent = 50 / Math.max(1, Math.floor(config.minDropletsPerTransfer));
+  if (params.concentrationTolerancePercent > 0 && impliedErrorPercent > params.concentrationTolerancePercent) {
+    issues.push({
+      level: 'warning',
+      code: 'dilution-precision-below-tolerance',
+      message:
+        `Intermediate planning allows transfers as small as ${config.minDropletsPerTransfer} droplet(s), which can be ` +
+        `up to ${fix(impliedErrorPercent, 1)}% off target — looser than the ${params.concentrationTolerancePercent}% ` +
+        `tolerance for this run. Raise "min droplets per transfer" to ` +
+        `${Math.ceil(50 / params.concentrationTolerancePercent)} to hold every dose inside it.`,
+    });
+  }
+
+  // Preparation transfers are held to the same precision rule as assay
+  // transfers: an intermediate made from a 1-droplet draw is no more accurate
+  // than a 1-droplet dose, and its error compounds into everything below it.
+  // The deepest single dilution step is therefore one precision-floor draw of
+  // parent into a full intermediate well.
+  const prepMinNl = Math.max(win.minNl, Math.max(1, Math.floor(config.minDropletsPerTransfer)) * droplet);
+  const maxStepFold = prepVolNl / prepMinNl;
 
   // ---- Group demands per compound -----------------------------------------
   const byCompound = new Map<string, CompoundPlan>();
@@ -594,9 +616,12 @@ export function planIntermediateDilutions(
     // the fold — maximises droplet resolution for every dose it serves.
     //
     // `chain` holds every concentration available to dilute from, neat stock
-    // first. A tier is made from the most dilute member that can still span the
-    // required fold in one step, which keeps each preparation transfer as large,
-    // and therefore as accurate, as possible.
+    // first. A tier is made from the *shallowest* member that can span the
+    // required fold in one step — preferring the neat stock over an existing
+    // intermediate whenever it can reach. Every extra preparation stage means
+    // re-seating, mixing and spinning the intermediate plate between passes, so
+    // depth is the expensive axis; among equally shallow parents the most
+    // dilute wins, since that makes the largest preparation transfer.
     let remaining = needsDilution.slice().sort((a, b) => b.molar - a.molar);
     const chain: ChainLink[] = [{ fold: 1, molar: stockMolar }];
     let tierIndex = 0;
@@ -625,12 +650,18 @@ export function planIntermediateDilutions(
       const foldMin = (planMinNl * stockMolar) / (top.molar * win.destVolNl);
       const foldMax = (win.maxNl * stockMolar) / (top.molar * win.destVolNl);
 
-      // Most dilute link that can reach the window in a single dilution step.
+      // Shallowest link that can reach the window in a single dilution step;
+      // among equally shallow candidates, the most dilute.
       let parent: ChainLink | null = null;
       for (const link of chain) {
         const lo = Math.max(foldMin, link.fold * 1.0000001);
         const hi = Math.min(foldMax, link.fold * maxStepFold);
-        if (hi >= lo) parent = link;
+        if (!(hi >= lo)) continue;
+        const linkStage = link.tier?.stage ?? 0;
+        const bestStage = parent ? (parent.tier?.stage ?? 0) : Number.POSITIVE_INFINITY;
+        if (linkStage < bestStage || (linkStage === bestStage && link.fold > parent!.fold)) {
+          parent = link;
+        }
       }
 
       if (!parent) {

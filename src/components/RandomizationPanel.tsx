@@ -300,6 +300,7 @@ export function RandomizationPanel({
     preset?.groupPlacement ?? 'keep-together'
   );
   const [groupsPerPlate, setGroupsPerPlate] = useState(preset?.groupsPerPlate ?? 4);
+  const [platesPerCurve, setPlatesPerCurve] = useState(preset?.platesPerCurve ?? 0);
 
   const [controls, setControls] = useState<ControlDraft[]>(() =>
     preset?.controls.length ? preset.controls.map(toControlDraft) : defaultControls()
@@ -406,6 +407,7 @@ export function RandomizationPanel({
       treatmentsPerPlate,
       groupPlacement,
       groupsPerPlate,
+      platesPerCurve,
       replicateStrategy,
       // No UI control for these two; a run template is the only way to set them.
       excludedWells: preset?.excludedWells ?? [],
@@ -436,6 +438,7 @@ export function RandomizationPanel({
     treatmentsPerPlate,
     groupPlacement,
     groupsPerPlate,
+    platesPerCurve,
     replicateStrategy,
     preset,
     weights,
@@ -836,6 +839,29 @@ export function RandomizationPanel({
                     if (curveCount > 0 && groupPlacement !== 'free') setGroupsPerPlate(v);
                     else setTreatmentsPerPlate(v);
                   }}
+                  className={inputClass}
+                />
+              </Field>
+            )}
+            {curveCount > 0 && plates > 1 && (
+              <Field
+                label="Plates per curve"
+                hint={
+                  platesPerCurve > 0 && platesPerCurve < plates
+                    ? `Each curve is repeated on ${platesPerCurve} of the ${plates} plates — ` +
+                      `${curveCount} curve(s) × ${platesPerCurve} = ${curveCount * platesPerCurve} placements, ` +
+                      `about ${Math.ceil((curveCount * platesPerCurve) / plates)} curve(s) per plate.`
+                    : `Every curve goes on all ${plates} plates.`
+                }
+              >
+                <input
+                  type="number"
+                  min={0}
+                  max={plates}
+                  value={platesPerCurve}
+                  onChange={(e) =>
+                    setPlatesPerCurve(Math.max(0, Math.min(plates, Number(e.target.value) || 0)))
+                  }
                   className={inputClass}
                 />
               </Field>

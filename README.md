@@ -55,6 +55,13 @@ from the concentration each intermediate well *actually* reaches after droplet
 rounding, not its nominal value, and preparation draws are charged against the
 stock well before any assay transfer is committed.
 
+Accuracy is one knob: `minDropletsPerTransfer`. Nearest-droplet rounding moves a
+transfer by at most half a droplet, so an *N*-droplet transfer is at most `50/N`
+percent off target. The default of 10 holds every dose inside 5 %; it is what
+stops a tier from packing doses down to where rounding shifts a fitted EC50. A
+wide curve legitimately costs several tiers — a 10-point 1:4 series spans
+262,000-fold and takes about five — so `maxTiersPerCompound` defaults to 8.
+
 Alongside the assay pick list you get `_intermediate_prep.csv` (build the plate),
 `_intermediate_map.csv` (what ended up in every intermediate well), and
 `_intermediate_worksheet.csv` (the same plate as µL bench instructions, for when
@@ -75,13 +82,23 @@ ring, and `doseGradient` drives the correlation between dose step and position t
 zero, so a plate gradient adds noise to the fitted curve instead of tilting its
 EC50. Per-curve diagnostics report both.
 
-How a curve is spread over the plate series is explicit (`groupPlacement`):
+How a curve is spread over the plate series is explicit. `platesPerCurve` says
+how many of the plates each curve lands on, and `groupPlacement` says how it sits
+on the plates it gets:
 
+- `platesPerCurve: 2` with `plates: 4` — **each curve is repeated on two separate
+  plates**. Curves are spread by seeded least-loaded assignment, so plate loads
+  differ by at most one curve and the plate *pairings* vary rather than every
+  curve sharing the same pair. Leave it 0 and every curve goes on every plate.
+- **Repeat on another plate** (`split-across-plates`) — each plate carrying the
+  curve gets one well per dose, so the plate series *is* the replication.
 - **Repeat the whole curve on every plate** (`keep-together`) — with incomplete
   blocking a plate carries whole curves, never a truncated one.
-- **Repeat on another plate** (`split-across-plates`) — each plate carries one
-  well per dose, and the plate series *is* the replication.
 - **No curve constraint** (`free`) — the pre-curve behaviour.
+
+So "47 compounds, 10 doses, each curve in duplicate on separate plates, 4 plates"
+is `plates: 4`, `platesPerCurve: 2`, `groupPlacement: split-across-plates`,
+`doseCurves.wellsPerDose: 1` — no hand-computed block sizes.
 
 In the Design panel, switch the treatment source to **Dose curves** and the list
 is generated from your compounds and the run's dose series. In a run template, set

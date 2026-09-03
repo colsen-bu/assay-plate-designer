@@ -973,6 +973,8 @@ function assemblePickList(
     }
 
     const bfStockNl = bf.wellVolume > 0 ? volumeToNanoliters(bf.wellVolume, bf.wellVolumeUnits) : undefined;
+    /** Wells whose compound volume already exceeds the backfill target. */
+    const overTargetWells: { barcode: string; well: string; used: number }[] = [];
     let cursor = 0;
     const keys = Array.from(destVolumeUsed.keys()).sort();
     for (const dk of keys) {
@@ -980,14 +982,11 @@ function assemblePickList(
       const [barcode, well] = dk.split('|');
       const deficitRaw = targetNl - used;
       if (deficitRaw <= 0) {
+        // Reported once at the end rather than per well: a target set below the
+        // largest compound transfer misses every well above it, and hundreds of
+        // identical warnings bury the one line that says what to change.
         if (deficitRaw < 0) {
-          issues.push({
-            level: 'warning',
-            code: 'backfill-target-too-low',
-            destinationPlateBarcode: barcode,
-            destinationWell: well,
-            message: `${barcode} ${well}: compound volume ${formatVolumeNl(used)} nL already exceeds the ${formatVolumeNl(targetNl)} nL backfill target — no backfill added, this well is not normalised.`,
-          });
+          overTargetWells.push({ barcode, well, used });
         }
         continue;
       }
@@ -1070,6 +1069,22 @@ function assemblePickList(
       });
       bu.transferCount += pieces.length;
       bu.totalVolumeNl = fix(bu.totalVolumeNl + deficit, 3);
+    }
+
+    if (overTargetWells.length > 0) {
+      const largest = overTargetWells.reduce((m, w) => (w.used > m.used ? w : m));
+      const needed = roundToDroplet(largest.used, droplet, 'up');
+      issues.push({
+        level: 'warning',
+        code: 'backfill-target-too-low',
+        destinationPlateBarcode: largest.barcode,
+        destinationWell: largest.well,
+        message:
+          `${overTargetWells.length} well(s) already receive more compound volume than the ` +
+          `${formatVolumeNl(targetNl)} nL backfill target, so they get no backfill and the plate is not ` +
+          `normalised. The largest is ${largest.barcode} ${largest.well} at ${formatVolumeNl(largest.used)} nL — ` +
+          `raise the backfill target to at least ${formatVolumeNl(needed)} nL.`,
+      });
     }
   }
 

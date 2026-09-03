@@ -179,10 +179,12 @@ export interface TreatmentGroup {
  * - `keep-together`        a group is allocated to a plate as a unit: a curve
  *                          is either entirely on a plate or entirely absent.
  *                          Only bites when `blockMode` is `incomplete`.
- * - `split-across-plates`  each plate carries one well per dose, and the
- *                          replication of the curve *is* the plate series —
- *                          "repeat the curve on another plate". Replicate
- *                          numbering follows the plate index.
+ * - `split-across-plates`  each plate carrying the curve gets one well per
+ *                          dose, so the replication of the curve *is* the plate
+ *                          series — "repeat the curve on another plate".
+ *                          Replicate numbering follows the plate index. Pair it
+ *                          with `platesPerCurve` to repeat on some plates
+ *                          rather than all of them.
  */
 export type GroupPlacement = 'free' | 'keep-together' | 'split-across-plates';
 
@@ -279,6 +281,20 @@ export interface ResolvedRandomizationConfig {
    * individual dose levels and so cannot express "four curves per plate".
    */
   groupsPerPlate: number;
+  /**
+   * How many of the `plates` each curve appears on. 0 (default) means every
+   * plate the block design puts it on.
+   *
+   * This is the direct way to say "run each curve in duplicate, on two separate
+   * plates": `plates: 4, platesPerCurve: 2`. The alternative — deriving
+   * `groupsPerPlate` from ⌈curves × repeats / plates⌉ — is arithmetic nobody
+   * should have to do, and gets silently wrong when the numbers do not divide.
+   *
+   * Curves are spread over plates by seeded least-loaded assignment, so plate
+   * loads differ by at most one curve and the plate *pairings* vary rather than
+   * every curve sharing the same pair.
+   */
+  platesPerCurve: number;
   replicateStrategy: ReplicateStrategy;
   /** Coarse grid used by the block-balance term. */
   blockGrid: PlateDimensions;
