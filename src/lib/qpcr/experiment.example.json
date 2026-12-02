@@ -1,0 +1,153 @@
+{
+  "kind": "qpcr-experiment",
+  "version": 1,
+  "_readme": [
+    "qPCR Plate Planner — experiment file.",
+    "",
+    "One JSON file describing a qPCR experiment: samples, targets and their dyes,",
+    "multiplex groups, technical replicates, NTC and no-RT controls, and how the",
+    "plate is laid out. Load it with the 'Experiment' button and the planner builds",
+    "the plate layout (splitting over several plates when needed), which you can",
+    "then export as a CSV or a QuantStudio plate-setup file.",
+    "",
+    "How to fill it in:",
+    "  - Keys starting with '_' (_readme, _docs) are documentation and are ignored on load.",
+    "  - '_docs' documents every field by dotted path, including allowed values.",
+    "    'targets[].reporter' means the 'reporter' field of an element of 'targets'.",
+    "  - Every section is optional; anything omitted keeps the default.",
+    "  - Unknown keys are reported as warnings on load instead of silently ignored,",
+    "    so a typo shows up rather than becoming a missing setting.",
+    "",
+    "The values below are a complete worked example: six samples, four FAM-labelled",
+    "targets each duplexed with a VIC-labelled GAPDH reference, triplicates, one no-RT",
+    "well per sample and triplicate NTCs per assay — 90 wells of a 96-well plate, one",
+    "sample per row. Replace them with your own.",
+    "",
+    "-------------------------------------------------------------------------------",
+    "RECIPES",
+    "",
+    "  SYBR, singleplex:   give every target  \"reporter\": \"SYBR\"  and leave 'multiplex'",
+    "                      empty. Each target gets its own wells.",
+    "  Duplex with a reference gene in every well:  FAM targets plus one VIC reference",
+    "                      with \"reference\": true, and multiplex",
+    "                      [[\"TARGET1\",\"GAPDH\"], [\"TARGET2\",\"GAPDH\"], ...].",
+    "  Too many reactions for one plate: the planner splits automatically.",
+    "                      layout.multiPlate 'sample-maximization' (default) splits by",
+    "                      target so every plate carries every sample, and repeats the",
+    "                      reference assays on every plate; 'gene-maximization' splits",
+    "                      by sample so every plate carries every target.",
+    "",
+    "Multiplex rules the planner enforces: targets sharing a well must have different",
+    "reporter dyes, and SYBR-type dyes cannot be multiplexed at all.",
+    "-------------------------------------------------------------------------------"
+  ],
+  "_docs": {
+    "kind": "Must be the literal string 'qpcr-experiment'. Identifies the file.",
+    "version": "Experiment file schema version. Currently 1.",
+    "meta.name": "Short name for the experiment. Used in export file names.",
+    "meta.description": "Free text describing the experiment.",
+    "meta.author": "Free text.",
+    "meta.created": "Free text date, e.g. '2026-12-01'.",
+    "plate.format": "Plate format: 96 or 384.",
+    "plate.excludeEdgeWells": "true leaves the outer ring of wells empty (to avoid evaporation or block-edge effects). Default false.",
+    "plate.excludedWells": "Further wells to leave empty, e.g. ['A1','H12']. 'A1' and 'A01' are both accepted.",
+    "samples": "Sample (template) names, in the order they should appear on the plate, e.g. ['Control 1','Control 2','Treated 1']. Names may contain spaces. NTC and no-RT wells are added automatically — do not list them here.",
+    "targets": "The genes / assays measured. Each entry is an object (fields below) or just a name, which means a SYBR target.",
+    "targets[].name": "REQUIRED. Target (gene) name, e.g. 'GAPDH'. Must be unique.",
+    "targets[].reporter": "Reporter dye: SYBR, FAM, VIC, HEX, ABY, JUN, TAMRA, Cy5, or any dye in your instrument's library. Default SYBR.",
+    "targets[].quencher": "Quencher: NFQ-MGB, QSY, BHQ, TAMRA, or None. Default None for SYBR, NFQ-MGB otherwise.",
+    "targets[].reference": "true for a reference (housekeeping / endogenous control) gene used for normalisation. Default false.",
+    "multiplex": "Targets run together in the same well, as a list of groups: [['IL6','GAPDH'], ['TNF','GAPDH']]. A target may appear in several groups. Targets in no group run as singleplex. Leave [] for an all-singleplex experiment.",
+    "replicates.technical": "Technical replicates per sample per assay, 1-12. Default 3. Replicates are placed side by side.",
+    "replicates.ntc": "No-template-control wells per assay, on every plate, 0-12. Default 3. 0 disables NTCs.",
+    "noRt.enabled": "true adds no-reverse-transcriptase controls, which reveal genomic-DNA contamination. Default false.",
+    "noRt.targets": "Run no-RT wells for the assays containing these targets. Empty (default) means one assay: the first containing a reference gene, or else the first assay.",
+    "noRt.replicates": "No-RT wells per sample per chosen assay, 1-12. Default 1.",
+    "layout.ordering": "'by-sample' (default) keeps each sample's assays together — with 4 assays in triplicate, one sample per 96-well row. 'by-target' keeps each assay's samples together.",
+    "layout.fillDirection": "'row' (default) fills A1, A2, A3…; 'column' fills A1, B1, C1….",
+    "layout.multiPlate": "How to split an experiment that does not fit on one plate. 'sample-maximization' (default): split by assay, every plate carries every sample and the reference assays. 'gene-maximization': split by sample, every plate carries every assay."
+  },
+  "meta": {
+    "name": "inflammation_panel",
+    "description": "Six samples, four FAM targets each duplexed with a VIC GAPDH reference, triplicates, no-RT and NTC controls.",
+    "author": "",
+    "created": "2026-12-01"
+  },
+  "plate": {
+    "format": 96,
+    "excludeEdgeWells": false,
+    "excludedWells": []
+  },
+  "samples": [
+    "Control 1",
+    "Control 2",
+    "Control 3",
+    "Treated 1",
+    "Treated 2",
+    "Treated 3"
+  ],
+  "targets": [
+    {
+      "name": "GAPDH",
+      "reporter": "VIC",
+      "quencher": "NFQ-MGB",
+      "reference": true
+    },
+    {
+      "name": "IL6",
+      "reporter": "FAM",
+      "quencher": "NFQ-MGB",
+      "reference": false
+    },
+    {
+      "name": "TNF",
+      "reporter": "FAM",
+      "quencher": "NFQ-MGB",
+      "reference": false
+    },
+    {
+      "name": "CXCL8",
+      "reporter": "FAM",
+      "quencher": "NFQ-MGB",
+      "reference": false
+    },
+    {
+      "name": "IL1B",
+      "reporter": "FAM",
+      "quencher": "NFQ-MGB",
+      "reference": false
+    }
+  ],
+  "multiplex": [
+    [
+      "IL6",
+      "GAPDH"
+    ],
+    [
+      "TNF",
+      "GAPDH"
+    ],
+    [
+      "CXCL8",
+      "GAPDH"
+    ],
+    [
+      "IL1B",
+      "GAPDH"
+    ]
+  ],
+  "replicates": {
+    "technical": 3,
+    "ntc": 3
+  },
+  "noRt": {
+    "enabled": true,
+    "targets": [],
+    "replicates": 1
+  },
+  "layout": {
+    "ordering": "by-sample",
+    "fillDirection": "row",
+    "multiPlate": "sample-maximization"
+  }
+}

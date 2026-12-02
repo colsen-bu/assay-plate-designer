@@ -1,26 +1,60 @@
 "use client"
 
 import React, { useState, useRef, useEffect, useCallback } from 'react';
-import { Save, FileDown, Upload, Trash, Calculator, Shuffle, FileUp, Share2, Copy, Check, X, LayoutGrid, FlaskConical, Droplets, FileJson } from 'lucide-react';
+import { Save, FileDown, Upload, Trash, FileUp, Share2, Copy, Check, X, FlaskConical, AlertTriangle } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
-import { TitrationCalculator } from '../lib/titration_calculation';
 import { createShareUrl, parseShareUrl, getNotationStats } from '../lib/plate-notation';
-import { PLATE_CONFIGURATIONS, type Well, type SavedPlate, type SelectionState } from '../lib/types';
+import {
+  PLATE_CONFIGURATIONS,
+  WELL_TASKS,
+  type PlateFormat,
+  type SavedPlate,
+  type SelectionState,
+  type TargetMap,
+  type Well,
+  type WellTask,
+} from '../lib/types';
 import packageJson from '../../package.json';
 import { CHANGELOG } from '../lib/changelog';
-import RandomizationPanel from './RandomizationPanel';
-import CompoundImportPanel from './CompoundImportPanel';
-import EchoExportPanel from './EchoExportPanel';
-import DesignTemplatePanel from './DesignTemplatePanel';
-import type { CompoundEntry } from '../lib/compound-import';
-import { expandDoseSeries, type EchoRunParameters } from '../lib/echo-export';
+import ExperimentBuilderPanel from './ExperimentBuilderPanel';
+import type { Experiment } from '../lib/qpcr/experiment-file';
+import type { LayoutResult } from '../lib/qpcr/layout';
 import {
-  templateToCompoundEntries,
-  templateToEchoParameters,
-  type DesignTemplate,
-  type TemplateExport,
-  type TemplateRandomization,
-} from '../lib/design-template';
+  TASK_BADGES,
+  TASK_COLORS,
+  TASK_LABELS,
+  ensureTargetDefs,
+  isEmptyWell,
+  migrateWells,
+  paletteColor,
+  parseTargetList,
+  rgbCss,
+  samplesInOrder,
+  targetsInOrder,
+  wellTask,
+} from '../lib/qpcr/model';
+import { validatePlate } from '../lib/qpcr/validate';
+import {
+  QUANTSTUDIO_BLOCKS,
+  downloadText,
+  exportPlateCsv,
+  exportQuantStudio,
+  importPlateCsv,
+  type QuantStudioBlock,
+} from '../lib/qpcr/export';
+
+/** What well colour encodes. */
+type ColorBy = 'target' | 'sample' | 'task';
+
+/** The well editor's form. `targets` is free text; commas separate multiplex targets. */
+interface EditForm {
+  sample: string;
+  targets: string;
+  task: WellTask;
+  quantity: string;
+}
+
+const EMPTY_EDIT: EditForm = { sample: '', targets: '', task: 'unknown', quantity: '' };
 
 const clamp = (value: number, min: number, max: number) => Math.min(Math.max(value, min), max);
 
@@ -28,7 +62,7 @@ const clamp = (value: number, min: number, max: number) => Math.min(Math.max(val
 // fixed Tailwind classes rendered at desktop widths, so nothing gets bigger than
 // before -- but below this the plate scales down to whatever the container can
 // actually show, so the full plate always fits without horizontal scrolling.
-const getMaxWellPx = (plateType: keyof typeof PLATE_CONFIGURATIONS): number => {
+const getMaxWellPx = (plateType: PlateFormat): number => {
   switch (plateType) {
     case 384:
       return 56;
@@ -47,9 +81,10 @@ interface PlateMetrics {
   headerFont: number;
   wellFont: number;
   wellPad: number;
-  showCellType: boolean;
-  showCompound: boolean;
-  showConcentration: boolean;
+  /** Show the target line(s). */
+  showTargets: boolean;
+  /** Show the sample line. */
+  showSample: boolean;
 }
 
 /**
@@ -59,7 +94,7 @@ interface PlateMetrics {
  * are laid out from the very same numbers.
  */
 const computePlateMetrics = (
-  plateType: keyof typeof PLATE_CONFIGURATIONS,
+  plateType: PlateFormat,
   containerWidth: number,
   viewportHeight: number
 ): PlateMetrics => {
@@ -93,92 +128,20 @@ const computePlateMetrics = (
     wellPad: well >= 40 ? 3 : well >= 24 ? 1 : 0,
     // Progressive disclosure: drop the least important text first, and below
     // ~22px fall back to colour fill + the `title` tooltip on every well.
-    showCellType: well >= 60,
-    showCompound: well >= 22,
-    showConcentration: well >= 40,
+    showTargets: well >= 22,
+    showSample: well >= 34,
   };
 };
 
-const getCompoundColor = (compound: string, concentration?: string, allWells?: { [key: string]: Well }): string => {
-  if (!compound) return 'transparent';
-  
-  // Base palette - storing hue and saturation only
-  const colorPalette = [
-    { h: 0, s: 85 },      // Red
-    { h: 210, s: 85 },    // Blue
-    { h: 120, s: 70 },    // Green
-    { h: 45, s: 90 },     // Yellow
-    { h: 280, s: 75 },    // Purple
-    { h: 30, s: 85 },     // Orange
-    { h: 340, s: 80 },    // Pink
-    { h: 180, s: 70 },    // Cyan
-    { h: 160, s: 65 },    // Teal
-    { h: 270, s: 60 },    // Violet
-    { h: 15, s: 80 },     // Coral
-    { h: 200, s: 75 },    // Sky Blue
-    { h: 80, s: 65 },     // Lime
-    { h: 320, s: 70 },    // Magenta
-    { h: 190, s: 80 },    // Turquoise
-    { h: 50, s: 85 },     // Bright Yellow
-    { h: 140, s: 70 },    // Emerald
-    { h: 240, s: 70 },    // Indigo
-    { h: 20, s: 75 },     // Salmon
-    { h: 300, s: 65 },    // Orchid
-  ];
-  
-  // Improved hash function for better distribution
-  let hash = 0;
-  for (let i = 0; i < compound.length; i++) {
-    const char = compound.charCodeAt(i);
-    hash = ((hash << 5) - hash) + char;
-    hash = hash & hash; // Convert to 32-bit integer
-  }
-  
-  // Use hash to select a color from the palette
-  const colorIndex = Math.abs(hash) % colorPalette.length;
-  const baseColor = colorPalette[colorIndex];
-  
-  // Default lightness
-  let lightness = 60;
-  
-  // If concentration and allWells are provided, adjust lightness based on concentration
-  if (concentration && allWells) {
-    const concValue = parseFloat(concentration);
-    if (!isNaN(concValue)) {
-      // Find all wells with the same compound
-      const sameCompoundConcentrations = Object.values(allWells)
-        .filter(w => w.compound === compound && w.concentration)
-        .map(w => parseFloat(w.concentration || '0'))
-        .filter(c => !isNaN(c));
-      
-      if (sameCompoundConcentrations.length > 0) {
-        const minConc = Math.min(...sameCompoundConcentrations);
-        const maxConc = Math.max(...sameCompoundConcentrations);
-        
-        // If there's a range, scale lightness from 75% (lighter, low dose) to 25% (dark, high dose)
-        if (maxConc > minConc) {
-          const normalized = (concValue - minConc) / (maxConc - minConc);
-          lightness = 85 - (normalized * 50); // Maps 0->75%, 1->25%
-        }
-      }
-    }
-  }
-  
-  return `hsla(${baseColor.h}, ${baseColor.s}%, ${lightness}%, 0.85)`;
-};
-
 const AssayPlateDesigner = () => {
-  const [plateType, setPlateType] = useState<keyof typeof PLATE_CONFIGURATIONS>(96);
+  const [plateType, setPlateType] = useState<PlateFormat>(96);
   const [wells, setWells] = useState<{ [key: string]: Well }>({});
+  /** Dye definitions for every target on the plate. */
+  const [targets, setTargets] = useState<TargetMap>({});
+  const [colorBy, setColorBy] = useState<ColorBy>('target');
   const [isSelecting, setIsSelecting] = useState(false);
   const [selection, setSelection] = useState<SelectionState | null>(null);
-  const [editData, setEditData] = useState({
-    cellType: '',
-    compound: '',
-    concentration: '',
-    concentrationUnits: ''
-  });
-  const [uniqueCompounds, setUniqueCompounds] = useState<Set<string>>(new Set());
+  const [editData, setEditData] = useState(EMPTY_EDIT);
 
   const [edgeEffectEnabled, setEdgeEffectEnabled] = useState(false);
   const [unusableWells, setUnusableWells] = useState<Set<string>>(new Set());
@@ -250,7 +213,6 @@ const AssayPlateDesigner = () => {
   const [, setActiveEdge] = useState<'horizontal' | 'vertical' | null>(null);
 
   const [showClearConfirm, setShowClearConfirm] = useState(false);
-  const [showTitrationModal, setShowTitrationModal] = useState(false);
 
   // Quick Share state
   const [showShareModal, setShowShareModal] = useState(false);
@@ -264,28 +226,17 @@ const AssayPlateDesigner = () => {
   // Version/changelog state
   const [isChangelogOpen, setIsChangelogOpen] = useState(false);
 
-  // Design / compound-list / Echo export panels. All three require a 96- or
-  // 384-well plate, which is what the randomizer and Echo exporter support.
-  const [showDesignModal, setShowDesignModal] = useState(false);
-  const [showCompoundImport, setShowCompoundImport] = useState(false);
-  const [showEchoExport, setShowEchoExport] = useState(false);
-  const [importedCompounds, setImportedCompounds] = useState<CompoundEntry[]>([]);
+  // Experiment builder. The last applied experiment is kept so reopening the
+  // panel resumes editing it.
+  const [showExperimentModal, setShowExperimentModal] = useState(false);
+  const [experiment, setExperiment] = useState<Experiment | null>(null);
 
-  // Run template. Applying one pre-loads the Design and Echo Export panels,
-  // which read these on mount, so the panels stay the single place that owns
-  // their own form state.
-  const [showTemplateModal, setShowTemplateModal] = useState(false);
-  const [templateName, setTemplateName] = useState('');
-  const [templateParams, setTemplateParams] = useState<EchoRunParameters | null>(null);
-  const [templateExport, setTemplateExport] = useState<TemplateExport | null>(null);
-  const [templateRandomization, setTemplateRandomization] = useState<TemplateRandomization | null>(null);
-  /**
-   * The applied template's expanded dose series, so the Design panel's curve
-   * builder offers exactly the concentrations the Echo export will produce.
-   */
-  const [templateDoseSeries, setTemplateDoseSeries] = useState<
-    { units: string; concentrations: number[] } | null
-  >(null);
+  // Export dialog (CSV / QuantStudio).
+  const [showExportModal, setShowExportModal] = useState(false);
+  const [qsBlock, setQsBlock] = useState<QuantStudioBlock>('96');
+  const [qsPassiveRef, setQsPassiveRef] = useState<'ROX' | 'None'>('ROX');
+  const [exportName, setExportName] = useState('');
+
   const changelogRef = useRef<HTMLDivElement | null>(null);
   const appVersion = packageJson.version as string;
 
@@ -305,7 +256,7 @@ const AssayPlateDesigner = () => {
 
   // Add this ref at the top of your component to track the previous edge effect state
   const prevEdgeEffectStateRef = useRef<boolean | undefined>(undefined);
-  const prevPlateTypeRef = useRef<keyof typeof PLATE_CONFIGURATIONS | undefined>(undefined);
+  const prevPlateTypeRef = useRef<PlateFormat | undefined>(undefined);
 
   const fileInputRef = useRef<HTMLInputElement>(null); // Ref for the hidden file input
 
@@ -314,116 +265,31 @@ const AssayPlateDesigner = () => {
     fileInputRef.current?.click();
   };
 
-  // Function to parse CSV row, handling quotes
-  const parseCsvRow = (row: string): string[] => {
-    const result: string[] = [];
-    let currentField = '';
-    let inQuotes = false;
-    for (let i = 0; i < row.length; i++) {
-      const char = row[i];
-      if (char === '"' && (i === 0 || row[i - 1] !== '\\')) { // Handle escaped quotes later if needed
-        inQuotes = !inQuotes;
-      } else if (char === ',' && !inQuotes) {
-        result.push(currentField.trim());
-        currentField = '';
-      } else {
-        currentField += char;
-      }
-    }
-    result.push(currentField.trim()); // Add the last field
-    return result.map(field => field.startsWith('"') && field.endsWith('"') ? field.slice(1, -1) : field);
-  };
-
-  // Updated file upload handler
+  /** Import a plate CSV (the format Export writes, or the pre-qPCR layout). */
   const handleFileUpload = (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
-
+    const input = event.target;
     const reader = new FileReader();
-
     reader.onload = (e) => {
-      const text = e.target?.result as string;
-      if (!text) {
-        alert('Error reading file content.');
+      const result = importPlateCsv(String(e.target?.result ?? ''));
+      input.value = '';
+      if (result.error) {
+        alert(`Could not import ${file.name}: ${result.error}`);
         return;
       }
-
-      try {
-        const lines = text.trim().split(/\r?\n/); // Split lines, handle Windows/Unix endings
-        if (lines.length < 2) {
-          alert('CSV file must contain at least a header and one data row.');
-          return;
-        }
-
-        const header = parseCsvRow(lines[0]);
-        
-        // Find indices of required and optional columns
-        const wellIndex = header.findIndex(h => h.toLowerCase() === 'well');
-        const cellTypeIndex = header.findIndex(h => h.toLowerCase() === 'cell type');
-        const compoundIndex = header.findIndex(h => h.toLowerCase() === 'compound');
-        const concentrationIndex = header.findIndex(h => h.toLowerCase() === 'concentration');
-        const unitsIndex = header.findIndex(h => h.toLowerCase() === 'concentration units');
-        const titrationIdIndex = header.findIndex(h => h.toLowerCase() === 'titration id');
-        const dilutionStepIndex = header.findIndex(h => h.toLowerCase() === 'dilution step');
-        const replicateIndex = header.findIndex(h => h.toLowerCase() === 'replicate');
-
-        // Validate required columns
-        if (wellIndex === -1 || cellTypeIndex === -1 || compoundIndex === -1) {
-          alert('CSV file is missing required columns: "Well", "Cell Type", or "Compound".');
-          return;
-        }
-
-        const newWells: { [key: string]: Well } = {};
-        for (let i = 1; i < lines.length; i++) {
-          if (!lines[i].trim()) continue; // Skip empty lines
-          const rowData = parseCsvRow(lines[i]);
-          const wellId = rowData[wellIndex]; 
-
-          if (!wellId) continue; // Skip rows without a Well ID
-
-          // Basic validation for wellId format (e.g., A1, B12)
-          if (!/^[A-Z]+\d+$/.test(wellId)) {
-             console.warn(`Skipping row ${i + 1}: Invalid Well ID format "${wellId}"`);
-             continue;
-          }
-
-          newWells[wellId] = {
-            cellType: rowData[cellTypeIndex] ?? '',
-            compound: rowData[compoundIndex] ?? '',
-            concentration: concentrationIndex !== -1 ? rowData[concentrationIndex] ?? '' : '',
-            concentrationUnits: unitsIndex !== -1 ? rowData[unitsIndex] ?? '' : '',
-            titrationId: titrationIdIndex !== -1 ? rowData[titrationIdIndex] ?? '' : '',
-            // Handle potential numeric conversion for dilutionStep and replicate
-            dilutionStep: dilutionStepIndex !== -1 && rowData[dilutionStepIndex] ? Number(rowData[dilutionStepIndex]) : undefined,
-            replicate: replicateIndex !== -1 && rowData[replicateIndex] ? Number(rowData[replicateIndex]) : undefined,
-          };
-        }
-
-        saveToHistory(wells); // Save current state before overwriting
-        setWells(newWells);
-        saveToHistory(newWells); // Save new state
-        setSelection(null); // Clear selection after import
-        alert('Plate data imported successfully!');
-
-      } catch (error) {
-        console.error("Error parsing CSV:", error);
-        alert('Failed to parse CSV file. Please ensure it is correctly formatted.');
-      }
-
-      // Reset file input value to allow uploading the same file again
-      if (event.target) {
-        event.target.value = '';
-      }
+      saveToHistory(wells);
+      setPlateType(result.format);
+      setWells(result.wells);
+      setTargets((prev) => ensureTargetDefs(result.wells, { ...prev, ...result.targets }));
+      saveToHistory(result.wells);
+      setSelection(null);
+      if (result.warnings.length) alert(`Imported with notes:\n\n${result.warnings.join('\n')}`);
     };
-
     reader.onerror = () => {
-      alert('Error reading file.');
-      // Reset file input value
-      if (event.target) {
-        event.target.value = '';
-      }
+      input.value = '';
+      alert(`Could not read ${file.name}.`);
     };
-
     reader.readAsText(file);
   };
 
@@ -434,6 +300,7 @@ const AssayPlateDesigner = () => {
       if (sharedPlate) {
         setPlateType(sharedPlate.plateType);
         setWells(sharedPlate.wells);
+        setTargets(sharedPlate.targets);
         // Clear the hash after loading
         window.history.replaceState(null, '', window.location.pathname);
       }
@@ -475,7 +342,7 @@ const AssayPlateDesigner = () => {
 
   // Handle Quick Share
   const handleQuickShare = useCallback(() => {
-    const url = createShareUrl(plateType, wells);
+    const url = createShareUrl(plateType, wells, targets);
     setShareUrl(url);
     setShortUrl('');
     setShortenError('');
@@ -492,7 +359,7 @@ const AssayPlateDesigner = () => {
     
     // Automatically generate a short URL
     shortenUrl(url);
-  }, [plateType, wells, shortenUrl]);
+  }, [plateType, wells, targets, shortenUrl]);
 
   // Copy share URL to clipboard (prefers short URL if available)
   const copyShareUrl = useCallback(async (useShort: boolean = true) => {
@@ -591,18 +458,7 @@ const AssayPlateDesigner = () => {
           if (e.key === 'c') {
             e.preventDefault();
             const selectedWellIds = getSelectedWells();
-            const wellData = selectedWellIds.map(wellId => {
-              const well = wells[wellId] || {};
-              return {
-                cellType: well.cellType || '',
-                compound: well.compound || '',
-                concentration: well.concentration || '',
-                concentrationUnits: well.concentrationUnits || '',
-                dilutionStep: well.dilutionStep,
-                replicate: well.replicate,
-                titrationId: well.titrationId
-              };
-            });
+            const wellData = selectedWellIds.map(wellId => wells[wellId] || {});
             navigator.clipboard.writeText(JSON.stringify(wellData));
             return;
           }
@@ -610,33 +466,14 @@ const AssayPlateDesigner = () => {
           if (e.key === 'x') {
             e.preventDefault();
             const selectedWellIds = getSelectedWells();
-            const wellData = selectedWellIds.map(wellId => {
-              const well = wells[wellId] || {};
-              return {
-                cellType: well.cellType || '',
-                compound: well.compound || '',
-                concentration: well.concentration || '',
-                concentrationUnits: well.concentrationUnits || '',
-                dilutionStep: well.dilutionStep,
-                replicate: well.replicate,
-                titrationId: well.titrationId
-              };
-            });
+            const wellData = selectedWellIds.map(wellId => wells[wellId] || {});
             navigator.clipboard.writeText(JSON.stringify(wellData));
             
             saveToHistory(wells);
 
             const newWells = { ...wells };
             selectedWellIds.forEach(wellId => {
-              newWells[wellId] = {
-                cellType: '',
-                compound: '',
-                concentration: '',
-                concentrationUnits: '',
-                dilutionStep: undefined,
-                replicate: undefined,
-                titrationId: undefined
-              };
+              delete newWells[wellId];
             });
             saveToHistory(newWells);
             setWells(newWells);
@@ -649,21 +486,20 @@ const AssayPlateDesigner = () => {
                 try {
                   const pastedData = JSON.parse(text);
                   if (!Array.isArray(pastedData)) return;
-                  
+
                   const selectedWellIds = getSelectedWells();
+                  const pasted = migrateWells(Object.fromEntries(pastedData.map((w, i) => [String(i), w])));
                   const newWells = { ...wells };
-                  
+
                   selectedWellIds.forEach((wellId, index) => {
-                    if (index < pastedData.length) {
-                      newWells[wellId] = {
-                        ...wells[wellId],
-                        ...pastedData[index]
-                      };
-                    }
+                    if (index >= pastedData.length) return;
+                    if (pasted[String(index)]) newWells[wellId] = pasted[String(index)];
+                    else delete newWells[wellId];
                   });
-                  
+
                   saveToHistory(wells);
                   setWells(newWells);
+                  setTargets((prev) => ensureTargetDefs(newWells, prev));
                 } catch (err) {
                   console.error('Failed to paste well data:', err);
                 }
@@ -684,15 +520,7 @@ const AssayPlateDesigner = () => {
           saveToHistory(wells);
 
           selectedWellIds.forEach(wellId => {
-            newWells[wellId] = {
-              cellType: '',
-              compound: '',
-              concentration: '',
-              concentrationUnits: '',
-              dilutionStep: undefined,
-              replicate: undefined,
-              titrationId: undefined
-            };
+            delete newWells[wellId];
           });
           
           saveToHistory(newWells);
@@ -797,54 +625,39 @@ const AssayPlateDesigner = () => {
     }
   }, [selection, plateType, wells, wellsHistory, historyIndex, getSelectedWells, saveToHistory]);
 
-  useEffect(() => {    
-    const compounds = new Set<string>();
-    Object.values(wells).forEach(well => {
-      const typedWell = well as Well;
-      if (typedWell.compound) {
-        if (typedWell.compound) {
-          compounds.add(typedWell.compound);
-        }
-      }
-    });
-    setUniqueCompounds(compounds);
-  }, [wells]);
-
   useEffect(() => {
     if (typeof window !== 'undefined') {
       const saved = localStorage.getItem('savedPlates');
       if (saved) {
-        setSavedPlates(JSON.parse(saved));
+        try {
+          const parsed = JSON.parse(saved) as Record<string, SavedPlate & { plateType: number }>;
+          const plates: Record<string, SavedPlate> = {};
+          for (const [name, p] of Object.entries(parsed)) {
+            // Plates saved before the qPCR pivot may be 6-48 well; those are dropped.
+            if (p.plateType !== 96 && p.plateType !== 384) continue;
+            const migrated = migrateWells(p.wells);
+            plates[name] = { plateType: p.plateType, wells: migrated, targets: ensureTargetDefs(migrated, p.targets ?? {}) };
+          }
+          setSavedPlates(plates);
+        } catch {
+          console.error('Saved plates in local storage could not be read.');
+        }
       }
     }
   }, []);
 
   useEffect(() => {
-    if (selection) {
-      const selectedWellIds = getSelectedWells();
-      if (selectedWellIds.length > 0) {
-        const firstWell = wells[selectedWellIds[0]] || {
-          cellType: '',
-          compound: '',
-          concentration: '',
-          concentrationUnits: ''
-        };
-          
-          setEditData({
-            cellType: firstWell.cellType || '',
-            compound: firstWell.compound || '',
-            concentration: firstWell.concentration || '',
-            concentrationUnits: firstWell.concentrationUnits || ''
-          });
-        }
-    } else {
-      setEditData({
-        cellType: '',
-        compound: '',
-        concentration: '',
-        concentrationUnits: ''
-      });
-    }
+    const first = selection ? wells[getSelectedWells()[0]] : undefined;
+    setEditData(
+      first
+        ? {
+            sample: first.sample ?? '',
+            targets: (first.targets ?? []).join(', '),
+            task: wellTask(first),
+            quantity: first.quantity !== undefined ? String(first.quantity) : '',
+          }
+        : EMPTY_EDIT
+    );
   }, [selection, wells, getSelectedWells]);
 
   const getRowLabel = (index: number): string => {
@@ -899,33 +712,46 @@ const AssayPlateDesigner = () => {
     const selectedWells = getSelectedWells();
     if (selectedWells.length === 0) return;
 
+    const sample = editData.sample.trim();
+    const names = parseTargetList(editData.targets);
+    const quantity = Number(editData.quantity);
     const newWells = { ...wells };
-    
+
     selectedWells.forEach(wellId => {
-      if (!unusableWells.has(wellId)) { 
-        const existingWell = wells[wellId] || {};
-        newWells[wellId] = {
-          ...existingWell,
-          // Only update fields that have values in editData (trim to check for empty strings)
-          ...(editData.cellType.trim() && { cellType: editData.cellType }),
-          ...(editData.compound.trim() && { compound: editData.compound }),
-          ...(editData.concentration.trim() && { concentration: editData.concentration }),
-          ...(editData.concentrationUnits.trim() && { concentrationUnits: editData.concentrationUnits })
-        };
+      if (unusableWells.has(wellId)) return;
+      const well: Well = { ...(wells[wellId] || {}) };
+      // Blank fields leave the existing value alone, so one field can be set
+      // across a mixed selection.
+      if (sample) well.sample = sample;
+      if (names.length) well.targets = names;
+      if (editData.task === 'unknown') delete well.task;
+      else well.task = editData.task;
+      if (editData.task === 'standard' && editData.quantity.trim() && Number.isFinite(quantity)) {
+        well.quantity = quantity;
+      } else if (editData.task !== 'standard') {
+        delete well.quantity;
       }
+      newWells[wellId] = well;
     });
-    
+
+    saveToHistory(wells);
+    setWells(newWells);
+    setTargets((prev) => ensureTargetDefs(newWells, prev));
+    saveToHistory(newWells);
+    setSelection(null);
+    setEditData(EMPTY_EDIT);
+  };
+
+  /** Empty the selected wells. */
+  const handleClearWells = () => {
+    const selectedWells = getSelectedWells();
+    if (!selectedWells.length) return;
+    const newWells = { ...wells };
+    selectedWells.forEach((id) => delete newWells[id]);
     saveToHistory(wells);
     setWells(newWells);
     saveToHistory(newWells);
     setSelection(null);
-    // Clear the form after applying
-    setEditData({
-      cellType: '',
-      compound: '',
-      concentration: '',
-      concentrationUnits: ''
-    });
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
@@ -933,12 +759,7 @@ const AssayPlateDesigner = () => {
       e.preventDefault();
       handleWellUpdate();
     } else if (e.key === 'Escape') {
-      setEditData({
-        cellType: '',
-        compound: '',
-        concentration: '',
-        concentrationUnits: ''
-      });
+      setEditData(EMPTY_EDIT);
     }
   };
 
@@ -1030,124 +851,51 @@ const AssayPlateDesigner = () => {
     });
   };
 
-  const handleRandomize = () => {
-    const selectedWellIds = getSelectedWells();
-    if (selectedWellIds.length <= 1) return;
-
-    const selectedWellData = selectedWellIds.map(id => wells[id] || {});
-
-    for (let i = selectedWellData.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [selectedWellData[i], selectedWellData[j]] = [selectedWellData[j], selectedWellData[i]];
-    }
-
-    const newWells = { ...wells };
-    selectedWellIds.forEach((wellId, index) => {
-      newWells[wellId] = selectedWellData[index];
-    });
-
-    saveToHistory(wells);
-    setWells(newWells);
-    saveToHistory(newWells);
-    setSelection(null);
-  };
-
-  const exportToCSV = () => {
-    const { rows, cols } = PLATE_CONFIGURATIONS[plateType];
-    // Add headers with potential titration/replicate info
-    let csv = 'Well,Cell Type,Compound,Concentration,Concentration Units,Titration ID,Dilution Step,Replicate\n';
-    
-    for (let row = 0; row < rows; row++) {
-      for (let col = 0; col < cols; col++) {
-        const wellId = `${getRowLabel(row)}${col + 1}`;
-        const well = wells[wellId] || {}; // Get well data or empty object
-        
-        // Ensure undefined values become empty strings for CSV
-        const cellType = well.cellType ?? '';
-        const compound = well.compound ?? '';
-        const concentration = well.concentration ?? '';
-        const concentrationUnits = well.concentrationUnits ?? '';
-        const titrationId = well.titrationId ?? '';
-        const dilutionStep = well.dilutionStep ?? '';
-        const replicate = well.replicate ?? '';
-
-        // Append row data, escaping commas within fields if necessary (basic example)
-        csv += `${wellId},"${cellType}","${compound}","${concentration}","${concentrationUnits}","${titrationId}","${dilutionStep}","${replicate}"\n`;
-      }
-    }
-    
-    if (typeof window !== 'undefined') {
-      const blob = new Blob([csv], { type: 'text/csv' });
-      const url = window.URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = 'plate_config.csv';
-      a.click();
-      window.URL.revokeObjectURL(url);
-    }
-  };
-
-  /** The randomizer and Echo exporter only support 96- and 384-well formats. */
-  const isEchoFormat = plateType === 96 || plateType === 384;
-
   /**
-   * Apply a generated design. Plate 1 replaces the current layout; any further
-   * replicate plates are stored as saved configurations so they are not lost,
-   * since the designer only holds one plate at a time.
+   * Apply a laid-out experiment. Plate 1 replaces the current layout; further
+   * plates are stored as saved plates so they are not lost, since the planner
+   * holds one plate at a time.
    */
-  const applyGeneratedDesign = (
-    wellsByPlate: Record<string, Well>[],
-    meta: { seed: string; config: unknown }
-  ) => {
-    if (!wellsByPlate.length) return;
+  const applyLayout = (result: LayoutResult, exp: Experiment) => {
+    if (!result.plates.length) return;
+    const defs: TargetMap = Object.fromEntries(exp.targets.map((t) => [t.name, t]));
+    const first = result.plates[0].wells;
 
     saveToHistory(wells);
-    setWells(wellsByPlate[0]);
-    saveToHistory(wellsByPlate[0]);
+    setPlateType(exp.format);
+    setEdgeEffectEnabled(exp.excludeEdgeWells);
+    setWells(first);
+    setTargets(defs);
+    saveToHistory(first);
     setSelection(null);
+    setExperiment(exp);
+    setExportName(exp.meta.name);
 
-    if (wellsByPlate.length > 1) {
+    if (result.plates.length > 1) {
+      const base = exp.meta.name || 'Experiment';
       const extras = { ...savedPlates };
-      wellsByPlate.slice(1).forEach((plateWells, i) => {
-        extras[`${meta.seed} P${i + 2}`] = { plateType, wells: plateWells };
+      result.plates.forEach((p, i) => {
+        extras[`${base} P${i + 1} of ${result.plates.length}`] = { plateType: exp.format, wells: p.wells, targets: defs };
       });
       setSavedPlates(extras);
       if (typeof window !== 'undefined') {
         localStorage.setItem('savedPlates', JSON.stringify(extras));
       }
     }
-
-    setShowDesignModal(false);
+    setShowExperimentModal(false);
   };
 
-  /**
-   * Adopt every setting in a validated run template.
-   *
-   * The template is the single source for the plate format, the compound list,
-   * and the parameters the Design and Echo Export panels open with; those two
-   * panels are only mounted while their modal is open, so they pick the new
-   * values up the next time they are opened.
-   */
-  const applyDesignTemplate = (template: DesignTemplate) => {
-    setPlateType(template.plate.format);
-    setTemplateParams(templateToEchoParameters(template));
-    setTemplateExport(template.export);
-    setTemplateRandomization(template.randomization);
-    setTemplateDoseSeries({
-      units: template.dose.units,
-      concentrations: expandDoseSeries(templateToEchoParameters(template).dose).map(
-        (d) => d.concentration
-      )
-    });
-    setTemplateName(template.meta.name || 'untitled template');
+  const exportBase = (exportName.trim() || 'qpcr_plate').replace(/[^\w.-]+/g, '_');
 
-    // An empty compound list means "keep what is loaded", so a template can
-    // carry only instrument settings without wiping an imported CSV.
-    if (template.compounds.length > 0) {
-      setImportedCompounds(templateToCompoundEntries(template));
-    }
+  const downloadCsv = () => {
+    downloadText(`${exportBase}.csv`, exportPlateCsv(wells, targets, exportName.trim() || 'Plate 1'), 'text/csv');
+  };
 
-    setShowTemplateModal(false);
+  const downloadQuantStudio = () => {
+    downloadText(
+      `${exportBase}_quantstudio_setup.txt`,
+      exportQuantStudio(wells, targets, plateType, { block: plateType === 384 ? '384' : qsBlock, passiveReference: qsPassiveRef })
+    );
   };
 
   const saveConfiguration = () => {
@@ -1156,7 +904,7 @@ const AssayPlateDesigner = () => {
     } else {
       const updatedSavedPlates = {
         ...savedPlates,
-        [newPlateName]: { plateType, wells },
+        [newPlateName]: { plateType, wells, targets },
       };
       setSavedPlates(updatedSavedPlates);
       if (typeof window !== 'undefined') {
@@ -1170,11 +918,50 @@ const AssayPlateDesigner = () => {
   const loadConfiguration = (plateName: string) => {
     const config = savedPlates[plateName];
     if (config) {
+      saveToHistory(wells);
       setPlateType(config.plateType);
       setWells(config.wells);
+      setTargets(config.targets ?? ensureTargetDefs(config.wells, {}));
+      saveToHistory(config.wells);
+      setSelection(null);
       setShowLoadModal(false);
     }
   };
+
+  // --- derived display state ---------------------------------------------------
+  const sampleKeys = samplesInOrder(wells);
+  const targetKeys = targetsInOrder(wells, targets).filter((t) => Object.values(wells).some((w) => w.targets?.includes(t)));
+  const plateIssues = validatePlate(wells, targets);
+  const issueWells = new Set(plateIssues.filter((i) => i.level === 'error').flatMap((i) => i.wells ?? []));
+  const hasContent = Object.values(wells).some((w) => !isEmptyWell(w));
+
+  /** Fill colours for a well: one per target when colouring by target, so multiplex wells show stripes. */
+  const wellFills = (well: Well): string[] => {
+    if (isEmptyWell(well)) return [];
+    const task = wellTask(well);
+    if (colorBy === 'task' || (task !== 'unknown' && task !== 'standard' && colorBy !== 'target')) {
+      return [rgbCss(TASK_COLORS[task])];
+    }
+    if (colorBy === 'sample') {
+      return well.sample ? [rgbCss(paletteColor(sampleKeys.indexOf(well.sample)))] : [rgbCss(TASK_COLORS[task])];
+    }
+    const names = well.targets ?? [];
+    return names.length ? names.map((n) => rgbCss(paletteColor(targetKeys.indexOf(n)))) : ['rgb(243, 244, 246)'];
+  };
+
+  const legendItems: { key: string; color: string; note?: string }[] =
+    colorBy === 'task'
+      ? WELL_TASKS.filter((t) => Object.values(wells).some((w) => !isEmptyWell(w) && wellTask(w) === t)).map((t) => ({
+          key: TASK_LABELS[t],
+          color: rgbCss(TASK_COLORS[t]),
+        }))
+      : colorBy === 'sample'
+        ? sampleKeys.map((s, i) => ({ key: s, color: rgbCss(paletteColor(i)) }))
+        : targetKeys.map((t, i) => ({
+            key: t,
+            color: rgbCss(paletteColor(i)),
+            note: targets[t] ? `${targets[t].reporter}${targets[t].reference ? ' · ref' : ''}` : 'no dye set',
+          }));
 
   return (
     <div className={`p-2 md:p-6 mx-auto select-none ${plateType === 384 ? 'max-w-full md:max-w-[92rem]' : 'max-w-full md:max-w-6xl'}`}>
@@ -1220,7 +1007,7 @@ const AssayPlateDesigner = () => {
         )}
       </div>
 
-      {uniqueCompounds.size > 0 && (
+      {legendItems.length > 0 && (
         <>
           {/* Toggle button for mobile */}
           <button
@@ -1241,7 +1028,7 @@ const AssayPlateDesigner = () => {
               onMouseDown={handleLegendMouseDown}
             >
               <div className="flex justify-between items-center mb-1 md:mb-2">
-                <h3 className="font-bold text-xs md:text-sm">Compound Legend</h3>
+                <h3 className="font-bold text-xs md:text-sm">{colorBy === 'target' ? 'Targets' : colorBy === 'sample' ? 'Samples' : 'Well types'}</h3>
                 <button
                   onClick={(e) => {
                     e.stopPropagation();
@@ -1254,13 +1041,15 @@ const AssayPlateDesigner = () => {
                 </button>
               </div>
               <div className="flex flex-col space-y-1 md:space-y-2">
-                {[...uniqueCompounds].map((compound: string) => (
+                {legendItems.map((item) => (
                   <div
-                    key={compound}
-                    className="flex items-center p-0.5 md:p-1 rounded text-xs"
-                    style={{ backgroundColor: getCompoundColor(compound) }}
+                    key={item.key}
+                    className="flex items-center justify-between gap-1 p-0.5 md:p-1 rounded text-xs"
+                    style={{ backgroundColor: item.color }}
+                    title={item.note ? `${item.key} (${item.note})` : item.key}
                   >
-                    <span className="truncate text-xs">{compound}</span>
+                    <span className="truncate text-xs">{item.key}</span>
+                    {item.note && <span className="shrink-0 text-[10px] text-gray-700">{item.note}</span>}
                   </div>
                 ))}
               </div>
@@ -1270,11 +1059,12 @@ const AssayPlateDesigner = () => {
       )}
 
       <div className="mb-4 md:mb-6 space-y-2 md:space-y-4">
+        <h1 className="text-lg md:text-2xl font-bold">qPCR Plate Planner</h1>
         <div className="flex flex-wrap items-center gap-2 md:gap-4">
           <select
             value={plateType.toString()}
             onChange={(e) => {
-              setPlateType(Number(e.target.value) as keyof typeof PLATE_CONFIGURATIONS);
+              setPlateType(Number(e.target.value) as PlateFormat);
               setSelection(null);
             }}
             className="p-2 border rounded"
@@ -1308,15 +1098,29 @@ const AssayPlateDesigner = () => {
           </button>
           
           <button
+            onClick={() => setShowExperimentModal(true)}
+            className="flex items-center px-4 py-2 bg-indigo-600 text-white rounded hover:bg-indigo-700 text-sm"
+            title="Lay out samples × targets × replicates with NTC and no-RT controls"
+          >
+            <FlaskConical className="w-4 h-4 mr-1" /> Experiment
+          </button>
+
+          <button
             onClick={triggerFileInput}
             className="flex items-center px-4 py-2 bg-teal-500 text-white rounded hover:bg-teal-600 text-sm"
+            title="Import a plate CSV"
           >
             <FileUp className="w-4 h-4 mr-1" /> Import
           </button>
-          
+
           <button
-            onClick={exportToCSV}
-            className="flex items-center px-4 py-2 bg-purple-500 text-white rounded hover:bg-purple-600 text-sm"
+            onClick={() => {
+              setQsBlock(plateType === 384 ? '384' : qsBlock === '384' ? '96' : qsBlock);
+              setShowExportModal(true);
+            }}
+            disabled={!hasContent}
+            className="flex items-center px-4 py-2 bg-purple-500 text-white rounded hover:bg-purple-600 text-sm disabled:opacity-40 disabled:cursor-not-allowed"
+            title="Export a CSV or a QuantStudio plate-setup file"
           >
             <FileDown className="w-4 h-4 mr-1" /> Export
           </button>
@@ -1334,53 +1138,6 @@ const AssayPlateDesigner = () => {
             <Share2 className="w-4 h-4 mr-1" /> Share
           </button>
 
-          <button
-            onClick={() => setShowTitrationModal(true)}
-            className="flex items-center px-4 py-2 bg-yellow-500 text-white rounded hover:bg-yellow-600 text-sm"
-          >
-            <Calculator className="w-4 h-4 mr-1" /> Titration
-          </button>
-
-          <button
-            onClick={() => setShowTemplateModal(true)}
-            className="flex items-center px-4 py-2 bg-slate-600 text-white rounded hover:bg-slate-700 text-sm"
-            title="Configure the whole run from a single JSON template file"
-          >
-            <FileJson className="w-4 h-4 mr-1" />
-            Template{templateName ? ' ✓' : ''}
-          </button>
-
-          <button
-            onClick={() => setShowDesignModal(true)}
-            disabled={!isEchoFormat}
-            className="flex items-center px-4 py-2 bg-indigo-600 text-white rounded hover:bg-indigo-700 text-sm disabled:opacity-40 disabled:cursor-not-allowed"
-            title={isEchoFormat
-              ? 'Generate a blocked, row/column-balanced, edge-aware randomized design'
-              : 'Randomized design requires a 96- or 384-well plate'}
-          >
-            <LayoutGrid className="w-4 h-4 mr-1" /> Design
-          </button>
-
-          <button
-            onClick={() => setShowCompoundImport(true)}
-            className="flex items-center px-4 py-2 bg-teal-600 text-white rounded hover:bg-teal-700 text-sm"
-            title="Import a compound list (CSV/TSV) for Echo cherry picking"
-          >
-            <FlaskConical className="w-4 h-4 mr-1" />
-            Compounds{importedCompounds.length > 0 ? ` (${importedCompounds.length})` : ''}
-          </button>
-
-          <button
-            onClick={() => setShowEchoExport(true)}
-            disabled={!isEchoFormat}
-            className="flex items-center px-4 py-2 bg-purple-600 text-white rounded hover:bg-purple-700 text-sm disabled:opacity-40 disabled:cursor-not-allowed"
-            title={isEchoFormat
-              ? 'Build and export an Echo Cherry Pick transfer list'
-              : 'Echo export requires a 96- or 384-well plate'}
-          >
-            <Droplets className="w-4 h-4 mr-1" /> Echo Export
-          </button>
-
           <label className="flex items-center space-x-1 cursor-pointer text-sm">
             <input
               type="checkbox"
@@ -1388,8 +1145,31 @@ const AssayPlateDesigner = () => {
               onChange={(e) => setEdgeEffectEnabled(e.target.checked)}
               className="form-checkbox h-4 w-4 text-blue-600"
             />
-            <span>Edge Effect Exclusion</span>
+            <span>Leave edge wells empty</span>
           </label>
+
+          <label className="flex items-center gap-1 text-sm">
+            <span>Colour by</span>
+            <select value={colorBy} onChange={(e) => setColorBy(e.target.value as ColorBy)} className="p-1 border rounded">
+              <option value="target">target</option>
+              <option value="sample">sample</option>
+              <option value="task">well type</option>
+            </select>
+          </label>
+
+          {plateIssues.length > 0 && (
+            <span
+              className={`flex items-center gap-1 text-xs px-2 py-1 rounded border ${
+                plateIssues.some((i) => i.level === 'error')
+                  ? 'bg-red-50 text-red-700 border-red-200'
+                  : 'bg-amber-50 text-amber-800 border-amber-200'
+              }`}
+              title={plateIssues.map((i) => i.message).join('\n')}
+            >
+              <AlertTriangle className="w-3.5 h-3.5" />
+              {plateIssues.length} plate check{plateIssues.length > 1 ? 's' : ''}
+            </span>
+          )}
         </div>
 
         {/* Hidden File Input */}
@@ -1401,44 +1181,58 @@ const AssayPlateDesigner = () => {
           style={{ display: 'none' }}
         />
 
+        <datalist id="planner-targets">
+          {targetsInOrder(wells, targets).map((t) => (
+            <option key={t} value={t} />
+          ))}
+        </datalist>
         <div className="space-y-1.5 md:space-y-2">
-          <input
-            type="text"
-            placeholder="Cell Type"
-            value={editData.cellType}
-            onChange={(e) => setEditData(prev => ({ ...prev, cellType: e.target.value }))}
-            onKeyDown={handleKeyDown}
-            className={`p-1.5 md:p-2 border rounded w-full text-sm md:text-base ${!selection || getSelectedWells().length === 0 ? 'opacity-50' : ''}`}
-            disabled={!selection || getSelectedWells().length === 0}
-          />
-          <input
-            type="text"
-            placeholder="Compound"
-            value={editData.compound}
-            onChange={(e) => setEditData(prev => ({ ...prev, compound: e.target.value }))}
-            onKeyDown={handleKeyDown}
-            className={`p-1.5 md:p-2 border rounded w-full text-sm md:text-base ${!selection || getSelectedWells().length === 0 ? 'opacity-50' : ''}`}
-            disabled={!selection || getSelectedWells().length === 0}
-          />
+          <div className="flex flex-col md:flex-row gap-1.5 md:gap-2">
+            <input
+              type="text"
+              placeholder="Sample"
+              value={editData.sample}
+              onChange={(e) => setEditData(prev => ({ ...prev, sample: e.target.value }))}
+              onKeyDown={handleKeyDown}
+              className={`p-1.5 md:p-2 border rounded w-full text-sm md:text-base ${!selection || getSelectedWells().length === 0 ? 'opacity-50' : ''}`}
+              disabled={!selection || getSelectedWells().length === 0}
+            />
+            <input
+              type="text"
+              list="planner-targets"
+              placeholder="Target(s) — separate multiplex targets with commas"
+              value={editData.targets}
+              onChange={(e) => setEditData(prev => ({ ...prev, targets: e.target.value }))}
+              onKeyDown={handleKeyDown}
+              className={`p-1.5 md:p-2 border rounded w-full text-sm md:text-base ${!selection || getSelectedWells().length === 0 ? 'opacity-50' : ''}`}
+              disabled={!selection || getSelectedWells().length === 0}
+            />
+          </div>
           <div className="flex space-x-1.5 md:space-x-2">
-            <input
-              type="text"
-              placeholder="Concentration"
-              value={editData.concentration}
-              onChange={(e) => setEditData(prev => ({ ...prev, concentration: e.target.value }))}
+            <select
+              value={editData.task}
+              onChange={(e) => setEditData(prev => ({ ...prev, task: e.target.value as WellTask }))}
               onKeyDown={handleKeyDown}
               className={`p-1.5 md:p-2 border rounded w-full text-sm md:text-base ${!selection || getSelectedWells().length === 0 ? 'opacity-50' : ''}`}
               disabled={!selection || getSelectedWells().length === 0}
-            />
-            <input
-              type="text"
-              placeholder="Units"
-              value={editData.concentrationUnits}
-              onChange={(e) => setEditData(prev => ({ ...prev, concentrationUnits: e.target.value }))}
-              onKeyDown={handleKeyDown}
-              className={`p-1.5 md:p-2 border rounded w-full text-sm md:text-base ${!selection || getSelectedWells().length === 0 ? 'opacity-50' : ''}`}
-              disabled={!selection || getSelectedWells().length === 0}
-            />
+              aria-label="Well type"
+            >
+              {WELL_TASKS.map((t) => (
+                <option key={t} value={t}>{TASK_LABELS[t]}</option>
+              ))}
+            </select>
+            {editData.task === 'standard' && (
+              <input
+                type="text"
+                inputMode="decimal"
+                placeholder="Quantity (e.g. copies)"
+                value={editData.quantity}
+                onChange={(e) => setEditData(prev => ({ ...prev, quantity: e.target.value }))}
+                onKeyDown={handleKeyDown}
+                className="p-1.5 md:p-2 border rounded w-full text-sm md:text-base"
+                disabled={!selection || getSelectedWells().length === 0}
+              />
+            )}
           </div>
           <div className="flex space-x-2">
             <button
@@ -1446,23 +1240,21 @@ const AssayPlateDesigner = () => {
               disabled={!selection || getSelectedWells().length === 0}
               className={`flex-1 px-4 py-2 text-white rounded ${
                 selection && getSelectedWells().length > 0
-                ? 'bg-blue-500 hover:bg-blue-600' 
+                ? 'bg-blue-500 hover:bg-blue-600'
                 : 'bg-gray-400 cursor-not-allowed'
               }`}
             >
               {selection && getSelectedWells().length > 0 ? 'Update Selected Wells' : 'Select Wells to Update'}
             </button>
             <button
-              onClick={handleRandomize}
-              disabled={!selection || getSelectedWells().length <= 1}
-              className={`flex items-center justify-center px-4 py-2 text-white rounded ${
-                selection && getSelectedWells().length > 1
-                ? 'bg-indigo-500 hover:bg-indigo-600'
-                : 'bg-gray-400 cursor-not-allowed'
+              onClick={handleClearWells}
+              disabled={!selection || getSelectedWells().length === 0}
+              className={`flex items-center justify-center px-4 py-2 rounded border ${
+                selection && getSelectedWells().length > 0 ? 'hover:bg-gray-50' : 'opacity-40 cursor-not-allowed'
               }`}
-              title="Randomize data within selected wells"
+              title="Empty the selected wells (Delete key)"
             >
-              <Shuffle className="w-4 h-4 mr-2" /> Randomize
+              <Trash className="w-4 h-4 mr-1" /> Clear wells
             </button>
           </div>
         </div>
@@ -1539,25 +1331,40 @@ const AssayPlateDesigner = () => {
                 const well: Well = wells[wellId] || {};
                 const isUnusable = unusableWells.has(wellId);
                 const isSelected = !isUnusable && getSelectedWells().includes(wellId);
-                const baseBgColor = well.compound ? getCompoundColor(well.compound, well.concentration, wells) : 'white';
-                const finalBgColor = isUnusable ? 'rgb(229 231 235)' : baseBgColor;
+                const fills = isUnusable ? [] : wellFills(well);
+                const task = wellTask(well);
+                const flagged = issueWells.has(wellId);
                 // Always available on hover -- this is the graceful degradation
                 // when the well is too small to render its text.
                 const wellTitle = [
                   wellId,
-                  isUnusable ? 'excluded (edge effect)' : '',
-                  well.cellType,
-                  well.compound,
-                  well.concentration ? `${well.concentration} ${well.concentrationUnits || ''}`.trim() : ''
+                  isUnusable ? 'excluded (edge)' : '',
+                  well.sample,
+                  (well.targets ?? [])
+                    .map((t) => (targets[t] ? `${t} (${targets[t].reporter})` : t))
+                    .join(' + '),
+                  task !== 'unknown' ? TASK_LABELS[task] : '',
+                  task === 'standard' && well.quantity !== undefined ? `qty ${well.quantity}` : '',
+                  well.replicate ? `rep ${well.replicate}` : '',
                 ].filter(Boolean).join(' \u00b7 ');
-
                 return (
                   <div
                     key={`${rowIndex}-${colIndex}`}
                     className={`flex-none border border-gray-300 relative overflow-hidden ${
                       isUnusable ? 'cursor-not-allowed' : 'cursor-pointer'
                     }`}
-                    style={{ width: metrics.well, height: metrics.well, backgroundColor: finalBgColor }}
+                    style={{
+                      width: metrics.well,
+                      height: metrics.well,
+                      backgroundColor: isUnusable ? 'rgb(229 231 235)' : fills.length ? fills[0] : 'white',
+                      backgroundImage:
+                        fills.length > 1
+                          ? `linear-gradient(to right, ${fills
+                              .map((c, i) => `${c} ${(i * 100) / fills.length}%, ${c} ${((i + 1) * 100) / fills.length}%`)
+                              .join(', ')})`
+                          : undefined,
+                      boxShadow: flagged ? 'inset 0 0 0 2px rgb(220 38 38)' : undefined,
+                    }}
                     title={wellTitle}
                     onMouseDown={(e) => handleMouseDown(rowIndex, colIndex, e)}
                     onMouseMove={() => handleMouseMove(rowIndex, colIndex)}
@@ -1574,16 +1381,19 @@ const AssayPlateDesigner = () => {
                          X
                        </div>
                     )}
-                    {!isUnusable && metrics.showCompound && (
+                    {!isUnusable && metrics.showTargets && !isEmptyWell(well) && (
                       <div
                         className="absolute inset-0 overflow-hidden pointer-events-none leading-tight"
                         style={{ padding: metrics.wellPad, fontSize: metrics.wellFont }}
                       >
-                        {metrics.showCellType && well.cellType && <span className="block truncate font-medium">{well.cellType}</span>}
-                        {well.compound && <span className="block truncate font-semibold">{well.compound}</span>}
-                        {metrics.showConcentration && well.concentration && (
-                          <span className="block truncate">
-                            {well.concentration} {well.concentrationUnits}
+                        {metrics.showSample && well.sample && <span className="block truncate font-medium">{well.sample}</span>}
+                        {well.targets?.length ? (
+                          <span className="block truncate font-semibold">{well.targets.join('+')}</span>
+                        ) : null}
+                        {TASK_BADGES[task] && (
+                          <span className="block truncate text-gray-700">
+                            {TASK_BADGES[task]}
+                            {task === 'standard' && well.quantity !== undefined && metrics.showSample ? ` ${well.quantity}` : ''}
                           </span>
                         )}
                       </div>
@@ -1674,41 +1484,6 @@ const AssayPlateDesigner = () => {
                 Cancel
               </button>
             </div>
-          </div>
-        </div>
-      )}
-
-      {showTitrationModal && (
-        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
-          <div className="bg-white p-6 rounded-lg max-w-md w-full">
-            <h2 className="text-xl font-bold mb-4">Setup Titration</h2>
-            <TitrationCalculator 
-              onCalculate={(results) => {
-                const newWells = { ...wells };
-                let updated = false;
-                results.forEach(result => {
-                  if (!unusableWells.has(result.wellId)) {
-                    newWells[result.wellId] = {
-                      ...wells[result.wellId],
-                      compound: result.compound,
-                      concentration: result.concentration.toString(),
-                      concentrationUnits: result.units,
-                      dilutionStep: result.dilutionStep,
-                      replicate: result.replicate,
-                      titrationId: result.titrationId
-                    };
-                    updated = true;
-                  }
-                });
-                if (updated) {
-                  saveToHistory(wells);
-                  setWells(newWells);
-                  saveToHistory(newWells);
-                }
-                setShowTitrationModal(false);
-              }}
-              onCancel={() => setShowTitrationModal(false)}
-            />
           </div>
         </div>
       )}
@@ -1851,60 +1626,110 @@ const AssayPlateDesigner = () => {
         </div>
       )}
 
-      {showDesignModal && isEchoFormat && (
+      {showExperimentModal && (
         <div className="fixed inset-0 bg-black bg-opacity-50 flex items-start justify-center z-50 p-4 overflow-y-auto">
           <div className="bg-white rounded-lg w-full max-w-5xl my-4">
-            <RandomizationPanel
-              plateType={plateType}
-              availableCompounds={Array.from(uniqueCompounds)}
-              initialConfig={templateRandomization ?? undefined}
-              initialDoseSeries={templateDoseSeries ?? undefined}
-              onApply={applyGeneratedDesign}
-              onClose={() => setShowDesignModal(false)}
+            <ExperimentBuilderPanel
+              format={plateType}
+              excludeEdgeWells={edgeEffectEnabled}
+              initial={experiment ?? undefined}
+              onApply={applyLayout}
+              onClose={() => setShowExperimentModal(false)}
             />
           </div>
         </div>
       )}
 
-      {showCompoundImport && (
-        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-start justify-center z-50 p-4 overflow-y-auto">
-          <div className="bg-white rounded-lg w-full max-w-5xl my-4">
-            <CompoundImportPanel
-              onImport={(compounds) => {
-                setImportedCompounds(compounds);
-                setShowCompoundImport(false);
-              }}
-              onClose={() => setShowCompoundImport(false)}
-            />
-          </div>
-        </div>
-      )}
+      {showExportModal && (
+        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
+          <div className="bg-white p-5 rounded-lg max-w-lg w-full max-h-[90vh] overflow-y-auto">
+            <div className="flex justify-between items-center mb-3">
+              <h2 className="text-xl font-bold">Export plate</h2>
+              <button onClick={() => setShowExportModal(false)} className="text-gray-500 hover:text-gray-700" aria-label="Close">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
 
-      {showEchoExport && isEchoFormat && (
-        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-start justify-center z-50 p-4 overflow-y-auto">
-          <div className="bg-white rounded-lg w-full max-w-5xl my-4">
-            <EchoExportPanel
-              plateType={plateType}
-              wells={wells}
-              compounds={importedCompounds}
-              initialParams={templateParams ?? undefined}
-              initialExport={templateExport ?? undefined}
-              onClose={() => setShowEchoExport(false)}
-            />
-          </div>
-        </div>
-      )}
+            <label className="flex items-center gap-2 text-sm mb-3">
+              <span className="shrink-0">Name</span>
+              <input
+                value={exportName}
+                onChange={(e) => setExportName(e.target.value)}
+                placeholder="qpcr_plate"
+                className="p-1.5 border rounded w-full"
+              />
+            </label>
 
-      {showTemplateModal && (
-        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-start justify-center z-50 p-4 overflow-y-auto">
-          <div className="bg-white rounded-lg w-full max-w-4xl my-4">
-            <DesignTemplatePanel
-              plateType={isEchoFormat ? plateType : 384}
-              currentParams={templateParams ?? undefined}
-              currentCompounds={importedCompounds}
-              onApply={applyDesignTemplate}
-              onClose={() => setShowTemplateModal(false)}
-            />
+            {plateIssues.length > 0 && (
+              <ul className="mb-3 flex flex-col gap-1 text-xs">
+                {plateIssues.map((i, k) => (
+                  <li
+                    key={k}
+                    className={`border rounded px-2 py-1 ${
+                      i.level === 'error'
+                        ? 'bg-red-50 border-red-200 text-red-700'
+                        : i.level === 'warning'
+                          ? 'bg-amber-50 border-amber-200 text-amber-800'
+                          : 'bg-blue-50 border-blue-200 text-blue-800'
+                    }`}
+                  >
+                    {i.message}
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            <div className="border rounded p-3 mb-3">
+              <h3 className="font-semibold text-sm">CSV</h3>
+              <p className="text-xs text-gray-600 mt-0.5 mb-2">
+                One row per well and target, with dyes. Re-imports here, and opens in any spreadsheet.
+              </p>
+              <button onClick={downloadCsv} className="flex items-center gap-1 px-3 py-1.5 text-sm bg-purple-500 text-white rounded hover:bg-purple-600">
+                <FileDown className="w-4 h-4" /> Download CSV
+              </button>
+            </div>
+
+            <div className="border rounded p-3">
+              <h3 className="font-semibold text-sm flex items-center gap-2">
+                QuantStudio plate setup
+                <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-amber-100 text-amber-800">beta</span>
+              </h3>
+              <p className="text-xs text-gray-600 mt-0.5 mb-2">
+                Tab-delimited .txt for QuantStudio 6/7 Flex and 12K Flex: in the software, Plate Setup →
+                Import Plate Setup. Not yet checked against a file from the instrument, so check the layout
+                after importing.
+              </p>
+              <div className="flex flex-wrap gap-3 text-sm mb-2">
+                <label className="flex items-center gap-1">
+                  <span>Block</span>
+                  <select
+                    value={plateType === 384 ? '384' : qsBlock}
+                    onChange={(e) => setQsBlock(e.target.value as QuantStudioBlock)}
+                    disabled={plateType === 384}
+                    className="p-1 border rounded"
+                  >
+                    {(plateType === 384 ? (['384'] as const) : (['96', '96-fast'] as const)).map((b) => (
+                      <option key={b} value={b}>{QUANTSTUDIO_BLOCKS[b]}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="flex items-center gap-1">
+                  <span>Passive reference</span>
+                  <select value={qsPassiveRef} onChange={(e) => setQsPassiveRef(e.target.value as 'ROX' | 'None')} className="p-1 border rounded">
+                    <option value="ROX">ROX</option>
+                    <option value="None">None</option>
+                  </select>
+                </label>
+              </div>
+              <button
+                onClick={downloadQuantStudio}
+                disabled={plateIssues.some((i) => i.level === 'error')}
+                className="flex items-center gap-1 px-3 py-1.5 text-sm bg-gray-800 text-white rounded hover:bg-gray-700 disabled:opacity-40 disabled:cursor-not-allowed"
+                title={plateIssues.some((i) => i.level === 'error') ? 'Fix the errors above first' : undefined}
+              >
+                <FileDown className="w-4 h-4" /> Download QuantStudio .txt
+              </button>
+            </div>
           </div>
         </div>
       )}

@@ -14,10 +14,10 @@ const geistMono = localFont({
 });
 
 export const metadata: Metadata = {
-  title: "Assay Plate Designer - Plan Your Experiments",
-  description: "Easily design, manage, and export assay plate layouts for biological experiments. Supports various plate types and features like edge effect handling and randomization.",
-  keywords: ["assay plate", "experiment design", "biology", "lab tool", "microplate", "well plate", "titration", "drug discovery"],
-  applicationName: "Assay Plate Designer",
+  title: "qPCR Plate Planner - Lay Out qPCR Experiments",
+  description: "Plan qPCR plates: lay out samples, targets and technical replicates with NTC and no-RT controls, multiplex probe assays with dye checks, and export a CSV or QuantStudio plate-setup file. 96- and 384-well.",
+  keywords: ["qPCR", "RT-qPCR", "plate layout", "qPCR plate planner", "multiplex qPCR", "QuantStudio", "NTC", "no-RT control", "96-well", "384-well", "lab tool"],
+  applicationName: "qPCR Plate Planner",
   authors: [{ name: "Chris Olsen" }], // TODO: Update with actual author info
   // Add other relevant metadata fields as needed
   // openGraph: { ... },
@@ -32,7 +32,7 @@ export default function RootLayout({
   const jsonLd = {
     '@context': 'https://schema.org',
     '@type': 'WebApplication',
-    name: 'Assay Plate Designer',
+    name: 'qPCR Plate Planner',
     description: metadata.description,
     applicationCategory: 'ScienceApplication',
     operatingSystem: 'All', // Assuming it's web-based

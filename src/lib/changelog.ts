@@ -6,6 +6,31 @@ export type ChangelogEntry = {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: "0.7.0",
+    date: "2026-12-01",
+    changes: [
+      "Now qPCR Plate Planner: the new Experiment panel lays out samples × targets × technical replicates, with NTC and no-RT controls added automatically",
+      "Multiplex-ready: targets can share a well, each with its own reporter dye. Dye clashes and multiplexed SYBR are caught before layout, and 'Duplex every target with the reference' builds the common FAM + VIC design in one click",
+      "Experiments too large for one plate are split automatically, keeping every sample on every plate (with the reference gene repeated) or every target on every plate",
+      "Export a QuantStudio 6/7 Flex / 12K Flex plate-setup file (beta) or a CSV with dyes; CSV import reads it back",
+      "Wells now hold a sample, one or more targets, and a type (sample, NTC, no-RT, standard). Colour by target, sample, or well type; multiplex wells show a stripe per target",
+      "Plate checks flag dye clashes, targets without an NTC, plates without a reference gene, and uneven replicates",
+      "Experiment files: save, load, or have an LLM write a whole experiment as one documented JSON file",
+      "Removed the randomized design engine, run templates, and the titration tool. 6–48-well formats are gone; qPCR uses 96 and 384",
+      "Share links and saved plates from earlier versions still open, with cell type and compound read as sample and target",
+      "Fixed: short links failed for names containing a % sign",
+    ],
+  },
+  {
+    version: "0.6.0",
+    date: "2026-11-30",
+    changes: [
+      "Removed Echo liquid-handler support: the Echo Export panel, compound-list import, intermediate dilution planning, and Cherry Pick transfer-list output. Echo workflows now live in a dedicated tool",
+      "Run templates now cover the plate format, dose series, and randomized design only (template version 2). Version 1 templates still load; their Echo sections are reported and ignored",
+      "Dose-curve compounds are listed in the template's randomization.doseCurves.compounds, or taken from the compounds already on the plate when left empty",
+    ],
+  },
+  {
     version: "0.5.0",
     date: "2026-08-31",
     changes: [

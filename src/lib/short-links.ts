@@ -76,8 +76,9 @@ export function extractNotationFromShareUrl(url: string): string | null {
       return null;
     }
 
-    const decoded = decodeURIComponent(pn);
-    return decodePlateNotation(decoded) ? decoded : null;
+    // URLSearchParams has already percent-decoded the value; decoding again
+    // would throw on any name containing '%'.
+    return decodePlateNotation(pn) ? pn : null;
   } catch {
     return null;
   }

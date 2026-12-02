@@ -1,269 +1,230 @@
 /**
- * Plate Notation (PN) - A compact, human-readable format for sharing plate configurations
- * Similar to FEN notation in chess, this allows easy URL-based sharing without encryption
- * 
- * Format: PN:v[version]/[plateType]/[well-data]
- * 
- * Well data format: wellId:cellType-compound-concentration-units-replicate
- * Wells are separated by asterisks (*), empty fields are omitted
- * 
- * Example: PN:v1/96/A1:CT1-CompA-10-uM-1*A2:CT1-CompA-5-uM-1
+ * Plate Notation (PN) — a compact, human-readable plate encoding for share URLs
+ * and QR codes, in the spirit of FEN for chess positions.
+ *
+ * Version 2 (qPCR):
+ *   PN:v2/<format>/<targets>/<wells>
+ *   targets: name-reporter-quencher-ref, separated by `*` (ref is 1 or empty)
+ *   wells:   wellId:sample-target+target-task-quantity-replicate, separated by `*`
+ *            task is empty (sample), n (NTC), r (no-RT) or s (standard)
+ *   Trailing empty fields are dropped.
+ *   Example: PN:v2/96/GAPDH-VIC-NFQ~dMGB-1*IL6-FAM/A1:Ctrl 1-IL6+GAPDH---1*H12:-IL6+GAPDH-n
+ *
+ * Version 1 (pre-qPCR) links, `wellId:cellType-compound-conc-units-replicate`,
+ * still decode; cell type and compound become sample and target.
  */
 
-import type { Well, PlateConfigurations } from './types';
+import type { PlateFormat, TargetMap, Well, WellTask } from './types';
+import { compareWellIds, ensureTargetDefs, isEmptyWell, migrateWells } from './qpcr/model';
 
-const PN_VERSION = 1;
-const FIELD_SEPARATOR = '-';
-const WELL_SEPARATOR = '*';
+const PN_VERSION = 2;
 const PN_PREFIX = 'PN:v';
+const FIELD = '-';
+const ITEM = '*';
+const MULTI = '+';
 
-// Characters that need escaping in the notation
-const ESCAPE_MAP: Record<string, string> = {
-  '-': '~d',
-  '*': '~a',
-  '~': '~~',
-};
+const ESCAPES: Record<string, string> = { '~': '~~', '-': '~d', '*': '~a', '/': '~s', '+': '~p', ':': '~c' };
+const UNESCAPES: Record<string, string> = Object.fromEntries(
+  Object.entries(ESCAPES).map(([ch, code]) => [code[1], ch])
+);
 
-/**
- * Escape special characters in a field value
- */
-function escapeField(value: string): string {
-  return value.replace(/[~\-*]/g, (char) => ESCAPE_MAP[char] || char);
+function escape(value: string): string {
+  return value.replace(/[~\-*/+:]/g, (ch) => ESCAPES[ch]);
 }
 
-/**
- * Encode a well's data into a compact string
- * Format: wellId:cellType-compound-concentration-units-replicate
- * Empty trailing fields are omitted
- */
-function encodeWell(wellId: string, well: Well): string | null {
-  // Skip completely empty wells
-  if (!well.cellType && !well.compound && !well.concentration) {
-    return null;
-  }
-
-  const fields = [
-    well.cellType || '',
-    well.compound || '',
-    well.concentration || '',
-    well.concentrationUnits || '',
-    well.replicate?.toString() || '',
-  ];
-
-  // Remove trailing empty fields
-  while (fields.length > 0 && fields[fields.length - 1] === '') {
-    fields.pop();
-  }
-
-  if (fields.length === 0) {
-    return null;
-  }
-
-  const escapedFields = fields.map(escapeField);
-  return `${wellId}:${escapedFields.join(FIELD_SEPARATOR)}`;
-}
-
-/**
- * Decode a well string back into wellId and Well data
- */
-function decodeWell(wellStr: string): { wellId: string; well: Well } | null {
-  const colonIndex = wellStr.indexOf(':');
-  if (colonIndex === -1) {
-    return null;
-  }
-
-  const wellId = wellStr.substring(0, colonIndex);
-  const dataStr = wellStr.substring(colonIndex + 1);
-
-  // Parse fields, handling escaped characters
-  const fields: string[] = [];
-  let currentField = '';
-  let i = 0;
-
-  while (i < dataStr.length) {
-    if (dataStr[i] === '~' && i + 1 < dataStr.length) {
-      // Escaped character - check what it is
-      const escapeSeq = dataStr.substring(i, i + 2);
-      if (escapeSeq === '~d') {
-        currentField += '-';
-        i += 2;
-      } else if (escapeSeq === '~a') {
-        currentField += '*';
-        i += 2;
-      } else if (escapeSeq === '~~') {
-        currentField += '~';
-        i += 2;
-      } else {
-        currentField += dataStr[i];
-        i++;
-      }
-    } else if (dataStr[i] === FIELD_SEPARATOR) {
-      fields.push(currentField);
-      currentField = '';
+/** Split on an unescaped separator, unescaping each part. */
+function split(text: string, sep: string): string[] {
+  const parts: string[] = [];
+  let cur = '';
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '~' && i + 1 < text.length) {
+      cur += UNESCAPES[text[i + 1]] ?? text[i + 1];
       i++;
+    } else if (ch === sep) {
+      parts.push(cur);
+      cur = '';
     } else {
-      currentField += dataStr[i];
-      i++;
+      cur += ch;
     }
   }
-  fields.push(currentField); // Add last field
-
-  const well: Well = {
-    cellType: fields[0] || undefined,
-    compound: fields[1] || undefined,
-    concentration: fields[2] || undefined,
-    concentrationUnits: fields[3] || undefined,
-    replicate: fields[4] ? parseInt(fields[4], 10) : undefined,
-  };
-
-  // Clean up undefined values
-  Object.keys(well).forEach((key) => {
-    if (well[key as keyof Well] === undefined || well[key as keyof Well] === '') {
-      delete well[key as keyof Well];
-    }
-  });
-
-  return { wellId, well };
+  parts.push(cur);
+  return parts;
 }
+
+/** Undo {@link escape}. */
+function unescape(text: string): string {
+  return text.replace(/~(.)/g, (_m, code: string) => UNESCAPES[code] ?? code);
+}
+
+/** Split without unescaping, so nested separators survive for the next level. */
+function splitRaw(text: string, sep: string): string[] {
+  const parts: string[] = [];
+  let cur = '';
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '~' && i + 1 < text.length) {
+      cur += ch + text[i + 1];
+      i++;
+    } else if (ch === sep) {
+      parts.push(cur);
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  parts.push(cur);
+  return parts;
+}
+
+function joinFields(fields: string[]): string {
+  const out = [...fields];
+  while (out.length && out[out.length - 1] === '') out.pop();
+  return out.join(FIELD);
+}
+
+const TASK_CODES: Record<WellTask, string> = { unknown: '', ntc: 'n', nrt: 'r', standard: 's' };
+const CODE_TASKS: Record<string, WellTask> = { n: 'ntc', r: 'nrt', s: 'standard' };
 
 export interface PlateNotationData {
   version: number;
-  plateType: keyof PlateConfigurations;
+  plateType: PlateFormat;
   wells: Record<string, Well>;
+  targets: TargetMap;
 }
 
-/**
- * Encode plate data into Plate Notation (PN) format
- */
-export function encodePlateNotation(
-  plateType: keyof PlateConfigurations,
-  wells: Record<string, Well>
-): string {
-  const wellStrings: string[] = [];
+/** Encode a plate. Only targets used on the plate are written. */
+export function encodePlateNotation(plateType: PlateFormat, wells: Record<string, Well>, targets: TargetMap): string {
+  const used = new Set<string>();
+  const wellItems: string[] = [];
+  for (const id of Object.keys(wells).sort(compareWellIds)) {
+    const w = wells[id];
+    if (isEmptyWell(w)) continue;
+    (w.targets ?? []).forEach((t) => used.add(t));
+    wellItems.push(
+      `${id}:${joinFields([
+        escape(w.sample ?? ''),
+        (w.targets ?? []).map(escape).join(MULTI),
+        TASK_CODES[w.task ?? 'unknown'],
+        w.quantity !== undefined ? String(w.quantity) : '',
+        w.replicate !== undefined ? String(w.replicate) : '',
+      ])}`
+    );
+  }
+  const targetItems = [...used]
+    .filter((n) => targets[n])
+    .map((n) => {
+      const t = targets[n];
+      return joinFields([escape(t.name), escape(t.reporter), escape(t.quencher), t.reference ? '1' : '']);
+    });
+  return `${PN_PREFIX}${PN_VERSION}/${plateType}/${targetItems.join(ITEM)}/${wellItems.join(ITEM)}`;
+}
 
-  // Sort wells by row then column for consistent ordering
-  const sortedWellIds = Object.keys(wells).sort((a, b) => {
-    const rowA = a.charCodeAt(0);
-    const rowB = b.charCodeAt(0);
-    if (rowA !== rowB) return rowA - rowB;
-    
-    const colA = parseInt(a.substring(1), 10);
-    const colB = parseInt(b.substring(1), 10);
-    return colA - colB;
-  });
-
-  for (const wellId of sortedWellIds) {
-    const well = wells[wellId];
-    const encoded = encodeWell(wellId, well);
-    if (encoded) {
-      wellStrings.push(encoded);
+function decodeV2(targetPart: string, wellPart: string): { wells: Record<string, Well>; targets: TargetMap } {
+  const targets: TargetMap = {};
+  if (targetPart) {
+    for (const item of splitRaw(targetPart, ITEM)) {
+      const [name, reporter, quencher, ref] = split(item, FIELD);
+      if (!name) continue;
+      targets[name] = { name, reporter: reporter || 'SYBR', quencher: quencher || 'None', reference: ref === '1' };
     }
   }
-
-  const wellData = wellStrings.join(WELL_SEPARATOR);
-  return `${PN_PREFIX}${PN_VERSION}/${plateType}/${wellData}`;
+  const wells: Record<string, Well> = {};
+  if (wellPart) {
+    for (const item of splitRaw(wellPart, ITEM)) {
+      const colon = item.indexOf(':');
+      if (colon < 1) continue;
+      const id = item.slice(0, colon);
+      const [sampleRaw = '', targetsRaw = '', task = '', quantity = '', replicate = ''] = splitRaw(item.slice(colon + 1), FIELD);
+      const well: Well = {};
+      const sample = unescape(sampleRaw);
+      if (sample) well.sample = sample;
+      const names = targetsRaw ? splitRaw(targetsRaw, MULTI).map(unescape).filter(Boolean) : [];
+      if (names.length) well.targets = names;
+      if (CODE_TASKS[task]) well.task = CODE_TASKS[task];
+      if (quantity && Number.isFinite(Number(quantity))) well.quantity = Number(quantity);
+      if (replicate && Number.isInteger(Number(replicate))) well.replicate = Number(replicate);
+      if (!isEmptyWell(well)) wells[id] = well;
+    }
+  }
+  return { wells, targets };
 }
 
-/**
- * Decode Plate Notation (PN) string back into plate data
- */
+function decodeV1(wellPart: string): Record<string, Well> {
+  const raw: Record<string, Record<string, unknown>> = {};
+  if (!wellPart) return {};
+  for (const item of splitRaw(wellPart, ITEM)) {
+    const colon = item.indexOf(':');
+    if (colon < 1) continue;
+    const [cellType, compound, , , replicate] = split(item.slice(colon + 1), FIELD);
+    raw[item.slice(0, colon)] = {
+      cellType,
+      compound,
+      ...(replicate ? { replicate: parseInt(replicate, 10) } : {}),
+    };
+  }
+  return migrateWells(raw);
+}
+
+/** Decode a notation string, or `null` when it is not a supported plate. */
 export function decodePlateNotation(notation: string): PlateNotationData | null {
-  // Validate prefix
-  if (!notation.startsWith(PN_PREFIX)) {
-    return null;
-  }
-
+  if (!notation.startsWith(PN_PREFIX)) return null;
   try {
-    const withoutPrefix = notation.substring(PN_PREFIX.length);
-    const parts = withoutPrefix.split('/');
-    
-    if (parts.length < 2) {
-      return null;
-    }
-
+    const parts = splitRaw(notation.slice(PN_PREFIX.length), '/');
     const version = parseInt(parts[0], 10);
-    if (isNaN(version) || version < 1) {
-      return null;
+    const plateType = parseInt(parts[1], 10);
+    if (!Number.isInteger(version) || version < 1 || version > PN_VERSION) return null;
+    if (plateType !== 96 && plateType !== 384) return null;
+
+    if (version === 1) {
+      const wells = decodeV1(parts[2] ?? '');
+      return { version, plateType, wells, targets: ensureTargetDefs(wells, {}) };
     }
-
-    const plateType = parseInt(parts[1], 10) as keyof PlateConfigurations;
-    if (![6, 12, 24, 48, 96, 384].includes(plateType)) {
-      return null;
-    }
-
-    const wells: Record<string, Well> = {};
-
-    // Handle case where there's well data
-    if (parts.length >= 3 && parts[2]) {
-      const wellStrings = parts[2].split(WELL_SEPARATOR);
-      
-      for (const wellStr of wellStrings) {
-        if (!wellStr.trim()) continue;
-        
-        const decoded = decodeWell(wellStr);
-        if (decoded) {
-          wells[decoded.wellId] = decoded.well;
-        }
-      }
-    }
-
-    return { version, plateType, wells };
+    const { wells, targets } = decodeV2(parts[2] ?? '', parts[3] ?? '');
+    return { version, plateType, wells, targets: ensureTargetDefs(wells, targets) };
   } catch (error) {
     console.error('Failed to decode plate notation:', error);
     return null;
   }
 }
 
-/**
- * Create a shareable URL with plate notation in the hash
- */
+/** Create a shareable URL with the plate in the hash. */
 export function createShareUrl(
-  plateType: keyof PlateConfigurations,
+  plateType: PlateFormat,
   wells: Record<string, Well>,
+  targets: TargetMap,
   baseUrl?: string
 ): string {
-  const notation = encodePlateNotation(plateType, wells);
-  const encoded = encodeURIComponent(notation);
+  const notation = encodePlateNotation(plateType, wells, targets);
   const base = baseUrl || (typeof window !== 'undefined' ? window.location.origin + window.location.pathname : '');
-  return `${base}#pn=${encoded}`;
+  return `${base}#pn=${encodeURIComponent(notation)}`;
 }
 
-/**
- * Parse plate notation from URL hash
- */
+/** Parse plate notation from a URL hash. */
 export function parseShareUrl(url?: string): PlateNotationData | null {
   const hash = url || (typeof window !== 'undefined' ? window.location.hash : '');
-  
-  if (!hash || !hash.includes('pn=')) {
-    return null;
-  }
-
+  if (!hash || !hash.includes('pn=')) return null;
   try {
-    const pnParam = hash.split('pn=')[1];
-    if (!pnParam) return null;
-    
-    // Handle any additional hash parameters
-    const notation = decodeURIComponent(pnParam.split('&')[0]);
-    return decodePlateNotation(notation);
+    const param = hash.split('pn=')[1];
+    if (!param) return null;
+    return decodePlateNotation(decodeURIComponent(param.split('&')[0]));
   } catch (error) {
     console.error('Failed to parse share URL:', error);
     return null;
   }
 }
 
-/**
- * Get statistics about the notation
- */
+/** Size statistics, used to warn when a QR code would be unreadably dense. */
 export function getNotationStats(notation: string): {
   charCount: number;
   wellCount: number;
   estimatedQrVersion: number;
 } {
   const charCount = notation.length;
-  const wellData = notation.split('/')[2] || '';
-  const wellCount = wellData ? wellData.split(WELL_SEPARATOR).length : 0;
-  
-  // Estimate QR version needed (rough approximation)
+  const parts = splitRaw(notation.slice(PN_PREFIX.length), '/');
+  const wellData = (parts[0] === '1' ? parts[2] : parts[3]) || '';
+  const wellCount = wellData ? splitRaw(wellData, ITEM).length : 0;
+
   let estimatedQrVersion: number;
   if (charCount <= 25) estimatedQrVersion = 1;
   else if (charCount <= 47) estimatedQrVersion = 2;
@@ -274,7 +235,7 @@ export function getNotationStats(notation: string): {
   else if (charCount <= 367) estimatedQrVersion = 8;
   else if (charCount <= 652) estimatedQrVersion = 11;
   else if (charCount <= 1273) estimatedQrVersion = 17;
-  else estimatedQrVersion = 25; // Larger plates may need high-capacity QR
+  else estimatedQrVersion = 25;
 
   return { charCount, wellCount, estimatedQrVersion };
 }

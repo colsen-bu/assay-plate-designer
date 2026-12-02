@@ -1,131 +1,113 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# qPCR Plate Planner
+
+Plan qPCR plates in the browser: list your samples and targets, and the planner
+lays out technical replicates, no-template controls (NTC) and no-RT controls on a
+96- or 384-well plate, splitting the experiment over several plates when it does
+not fit on one. Export the result as a CSV or as a QuantStudio plate-setup file.
 
 ## Getting Started
 
-First, run the development server:
-
 ```bash
+npm install
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Open [http://localhost:3000](http://localhost:3000).
 
-## Run Templates
+## Planning an Experiment
 
-Instead of clicking through every drop-down, a whole run can be specified in one
-JSON file: plate format, compound list, dose series, Echo transfer limits,
-intermediate dilution plates, DMSO backfill, pick-list columns, and the
-randomized-design parameters.
+Click **Experiment** and fill in:
 
-- Click **Template** in the toolbar to download a documented example, a blank
-  starting point, or a capture of the current settings — then upload a filled-in
-  file to configure the app in one step.
-- The canonical template is served at
-  [`/assay-plate-design-template.json`](public/assay-plate-design-template.json),
-  so it can be fetched by URL and handed to an LLM. Every field is documented
-  inside the file, in the `_docs` block, including its allowed values.
-- Uploads are validated before anything is applied: unknown keys, out-of-range
-  values, and invalid enum members are reported by dotted path rather than
-  silently dropped.
+- **Samples**: one per line, or paste a spreadsheet column.
+- **Targets**: name, reporter dye, quencher, and whether it is a reference
+  (housekeeping) gene.
+- **Multiplex groups**: targets that share a well. "Duplex every target with
+  *reference*" builds the common FAM-target + VIC-reference design in one click.
+  Targets in no group run as singleplex.
+- **Replicates & controls**: technical replicates, NTC wells per assay, and
+  optional no-RT wells, which run by default on one assay per sample, preferring
+  the reference gene.
+- **Layout**: plate format, ordering, fill direction, and edge-well exclusion.
 
-The source of truth is `src/lib/design-template.example.json`; `npm run build`
-copies it to `public/`, and `runDesignTemplateSelfChecks()` (exposed under
-"Show template self-checks" in the panel) asserts that it stays in agreement
-with the parser and the application defaults.
+The preview updates as you type. **Apply to plate** puts plate 1 in the editor.
+Further plates go to **Load** under the experiment's name.
 
-## Dose Series Wider Than One Stock
+### Layout rules
 
-The Echo dilutes by varying the transfer volume, so a single source well only
-reaches concentrations between one droplet and the vehicle ceiling — from a
-10 mM stock into 40 µL that is roughly 160-fold, or seven 2-fold steps. A
-10-point 3-fold curve does not fit.
+- Replicate sets are placed side by side and never split across the end of a row.
+  With the default "keep each sample's assays together", 4 assays in triplicate
+  fill exactly one 96-well row per sample.
+- NTCs follow each assay's samples. No-RT wells follow the samples.
+- When an experiment needs more than one plate:
+  - **All samples on every plate** (sample maximization, the default) splits by
+    assay, so each gene is compared across samples within a run. Reference
+    assays repeat on every plate so each plate can be normalised on its own.
+  - **All targets on every plate** (gene maximization) splits by sample.
+    Samples on different plates are then compared across runs, so add an
+    inter-run calibrator if you compare them.
 
-The exporter now plans the **intermediate dilution plates** that make it fit. It
-works out which doses fall below the stock's window, picks the fewest dilution
-tiers that bring them back inside it (cascading tier → tier when one step cannot
-span the fold), lays them out on an intermediate plate, and emits a **separate
-preparation pick list that runs first**. Downstream concentrations are computed
-from the concentration each intermediate well *actually* reaches after droplet
-rounding, not its nominal value, and preparation draws are charged against the
-stock well before any assay transfer is committed.
+### Multiplex checks
 
-Accuracy is one knob: `minDropletsPerTransfer`. Nearest-droplet rounding moves a
-transfer by at most half a droplet, so an *N*-droplet transfer is at most `50/N`
-percent off target. The default of 10 holds every dose inside 5 %; it is what
-stops a tier from packing doses down to where rounding shifts a fitted EC50. A
-wide curve legitimately costs several tiers — a 10-point 1:4 series spans
-262,000-fold and takes about five — so `maxTiersPerCompound` defaults to 8.
+Targets sharing a well must use different reporter dyes. SYBR-type
+(intercalating) dyes cannot be multiplexed at all. The planner refuses to lay out
+a design that breaks either rule, and the plate checks flag hand-edited wells
+that do.
 
-Alongside the assay pick list you get `_intermediate_prep.csv` (build the plate),
-`_intermediate_map.csv` (what ended up in every intermediate well), and
-`_intermediate_worksheet.csv` (the same plate as µL bench instructions, for when
-the plate is made off-instrument). See
-[`docs/echo-export.md`](docs/echo-export.md) §2.5.
+## Editing by Hand
 
-## Dose Curves Are Not One Condition
+Drag to select wells, then set Sample, Target(s), and well type (Sample, NTC,
+No-RT, Standard with a quantity). Separate multiplex targets with commas. Copy,
+cut, paste, Delete, and undo (⌘/Ctrl+Z) work on the selection. The **plate
+checks** badge lists problems such as dye clashes, targets with no NTC, a plate
+with no reference gene, or uneven replicate counts.
 
-A dose–response curve is one condition *per dose point*. Treating a compound as a
-single randomized treatment balances the compound across the plate but leaves the
-doses inside it free to line up with a row, a column, or the dispense order —
-exactly the artifact randomization is supposed to remove.
+## Export and Import
 
-The design engine models a curve as a **treatment group**: every dose point is its
-own level, tagged with its curve and dose step. Two cost terms come with it —
-`groupBalance` spreads the whole curve over rows, columns, blocks and the edge
-ring, and `doseGradient` drives the correlation between dose step and position to
-zero, so a plate gradient adds noise to the fitted curve instead of tilting its
-EC50. Per-curve diagnostics report both.
+- **CSV**: one row per well × target, with dyes: `Plate, Well, Sample, Target,
+  Task, Reporter, Quencher, Reference, Quantity, Replicate`. **Import** reads it
+  back, and also reads the CSV layout from before the qPCR pivot.
+- **QuantStudio plate setup** (beta): tab-delimited `.txt` for QuantStudio
+  6/7 Flex and 12K Flex (Plate Setup → Import Plate Setup). Multiplex wells get
+  one line per target. No-RT wells are written as `UNKNOWN` under
+  "*sample* -RT", so the software does not pool them with the sample. Well
+  numbering is assumed 1-based and row-major. This has not yet been checked
+  against a file exported from the instrument, so check the layout after
+  importing.
 
-How a curve is spread over the plate series is explicit. `platesPerCurve` says
-how many of the plates each curve lands on, and `groupPlacement` says how it sits
-on the plates it gets:
+## Experiment Files
 
-- `platesPerCurve: 2` with `plates: 4` — **each curve is repeated on two separate
-  plates**. Curves are spread by seeded least-loaded assignment, so plate loads
-  differ by at most one curve and the plate *pairings* vary rather than every
-  curve sharing the same pair. Leave it 0 and every curve goes on every plate.
-- **Repeat on another plate** (`split-across-plates`) — each plate carrying the
-  curve gets one well per dose, so the plate series *is* the replication.
-- **Repeat the whole curve on every plate** (`keep-together`) — with incomplete
-  blocking a plate carries whole curves, never a truncated one.
-- **No curve constraint** (`free`) — the pre-curve behaviour.
+An experiment can be saved and loaded as one JSON file (**Save / Load
+experiment file** in the Experiment panel). The annotated template, served at
+[`/qpcr-experiment-template.json`](public/qpcr-experiment-template.json),
+documents every field in its `_docs` block, so it can be handed to an LLM ("fill
+this in for 12 samples and these 6 genes, duplexed with GAPDH"). Loading
+validates the file and reports unknown keys, invalid values, and undefined
+multiplex targets by dotted path.
 
-So "47 compounds, 10 doses, each curve in duplicate on separate plates, 4 plates"
-is `plates: 4`, `platesPerCurve: 2`, `groupPlacement: split-across-plates`,
-`doseCurves.wellsPerDose: 1` — no hand-computed block sizes.
+The source of truth is `src/lib/qpcr/experiment.example.json`. `npm run build`
+copies it to `public/`.
 
-In the Design panel, switch the treatment source to **Dose curves** and the list
-is generated from your compounds and the run's dose series. In a run template, set
-`randomization.doseCurves.enabled`. Ad-hoc conditions can be grouped by hand with
-a `[group]` prefix in the condition list.
+## Sharing
+
+**Share** encodes the plate, target dyes included, in the URL hash and offers a
+short link and QR code. Links created before the qPCR pivot still open, with
+cell type and compound read as sample and target.
+
+## Code Map
+
+| Path | What |
+| --- | --- |
+| `src/lib/qpcr/layout.ts` | Deterministic layout engine and multi-plate splitting |
+| `src/lib/qpcr/validate.ts` | Plate checks |
+| `src/lib/qpcr/export.ts` | CSV export/import, QuantStudio export |
+| `src/lib/qpcr/experiment-file.ts` | Experiment file schema and parser |
+| `src/lib/qpcr/self-checks.ts` | Engine self-checks ("Show self-checks" in the Experiment panel) |
+| `src/lib/plate-notation.ts` | Share-link encoding |
+| `src/components/ExperimentBuilderPanel.tsx` | Experiment panel |
+| `src/components/AssayPlateDesigner.tsx` | Plate editor |
 
 ## Runtime Notes
 
-- Internal short links use server routes: `/api/shorten` and `/s/[id]`.
-- The app now runs in server mode by default.
-- If you need a static export build, set `NEXT_STATIC_EXPORT=true` before build.
-
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
-
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
-
-## Learn More
-
-To learn more about Next.js, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+- Short links use server routes: `/api/shorten` and `/s/[id]`.
+- The app runs in server mode by default. For a static export build, set
+  `NEXT_STATIC_EXPORT=true` before building.
